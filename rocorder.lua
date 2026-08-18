@@ -122,23 +122,95 @@
 -- CONSTITUTIVE the moment anything consumes them, so a /4 reader must refuse a
 -- file that has them. Two independent refusals: `format` becomes
 -- "ROCORDER/5", and `requiredFeatures` gains "joints/1". With the flag OFF the
--- file is byte-for-byte the /4 it always was and still says ROCORDER/4 — the
--- version describes the FILE, not the writer, which is the only scheme under
--- which turning the flag off does not strand every tool in the tree.
+-- frame grammar and every CONSTITUTIVE record are byte-for-byte unchanged and
+-- the file still says ROCORDER/4 — the version describes the FILE, not the
+-- writer, which is the only scheme under which turning the flag off does not
+-- strand every tool in the tree.
 --
--- THE PRICE, MEASURED — evidence/replay/recorder_v2/price_joints.py 1.1.1 on
--- the repaired first live /4 recording (11,838,053 B, 1,628 frames, 93.9% of
--- its pose bytes belonging to rigs, i.e. the WORST case for this feature):
---   * a part column costs a mean 60.344 B over 184,198 emitted columns
---   * a joint column costs a mean 50.219 B — 0.832x, because joint transforms
---     are LOCAL offsets while part poses are WORLD positions at ~7,000 studs
---     and the encoder is TEXT, so digit count is byte count
+-- THAT SENTENCE USED TO SAY "the FILE is byte-for-byte the /4 it always was",
+-- IN THREE PLACES, AND IT WAS FALSE IN THREE DIFFERENT WAYS. THE THIRD IS
+-- STILL TRUE OF THIS FILE AND IS WRITTEN OUT AFTER THE OTHER TWO.
+--   * `capturePolicy.jointPosesNote` changed text, so the HEADER differs
+--     (MEASURED, adversarial_r16j/verify_v4_identical.py: keys added none,
+--     removed none, changed exactly {capturePolicy}). The header is not a
+--     constitutive record and no /4 reader keys on that note, so the file is
+--     still a /4 — but it is not the same bytes, and the correct claim is the
+--     one now written above, which this file had already got right at 2.3.0.
+--   * FOR ONE ROUND IT WAS FALSE OF A CONSTITUTIVE RECORD TOO. [2.5.0/JLAZY]
+--     gated the Instant-Replay `#J` on `e.jn`, which is nil on every /4 row,
+--     so a /4 clip carried NO BIND GRAPH AT ALL while 2.4.4-alpha and 8814338
+--     both carried one. Fixed at Replay:save; the gate that measures it is
+--     evidence/replay/recorder_v2/joints_r16h/verify_ir_declare.py, which
+--     drives the real declaration region of all three builds in a Lua VM.
+--     A claim of byte-identity that no instrument checks is a claim that
+--     drifts, and this one did.
+--   * THE THIRD IS OPEN, AND THE SENTENCE ABOVE IS STILL WRONG BECAUSE OF IT.
+--     `#J` IS A CONSTITUTIVE RECORD (without it rocorder_importer.py guesses a
+--     hierarchy from part names: MEASURED 0 of 119 and 0 of 131 viewmodel
+--     links synthesizable on the one real /4 recording with a viewmodel), AND
+--     WITH CAPTURE_JOINTS OFF IT IS NOT THE SAME RECORD 2.4.4-alpha WRITES.
+--     `Tracker:_appendNewParts` calls `Tracker:_mergeJoints` UNCONDITIONALLY
+--     -- it is not behind CAPTURE_JOINTS -- so a joint whose Motor6D is
+--     destroyed (a tool swap, an accessory churn) keeps its index forever and
+--     `#J` is re-emitted whole.  MEASURED by driving the real
+--     `_appendNewParts` of each build in its own Lua VM (evidence/replay/
+--     recorder_v2/adversarial_r17_drift/verify_drift_scenarios.py -- 3 of 7
+--     scenarios differ): ONE tool swap -> 2.4.4 declares 3 joints, this build
+--     declares 4, the extra one naming a destroyed part's slot; a 100-swap
+--     ladder -> 2 joints / 28,484 B against 101 joints / 754,318 B, a 26.48x
+--     payload, quadratic because `#J` is re-emitted whole each time.  On the
+--     real 11.8 MB recording, replaying its own observed collectJoints
+--     sequence under both rules (measure_real_J_merge.py): 110 joints /
+--     99,331 B wholesale against 147-203 joints / 118,161-150,307 B merged,
+--     i.e. 1.19x-1.51x.
+--     IT CUTS BOTH WAYS AND BOTH HALVES ARE REAL.  The merge also FIXES
+--     [2.4.3/JOINTRETRY] -- two lives in that file ship a body with NO
+--     SKELETON under the wholesale rule and 15 joints under the merge -- and
+--     it inflates the viewmodel, whose graph churns 6 times inside one
+--     revision.  `_mergeJoints` IS NOT A REGRESSION.  IT IS A DIFFERENT /4
+--     FILE.  What is wrong is the claim that it is the same one.
+--     THE FRAME STREAM IS GENUINELY UNCHANGED: a radius leave-and-return with
+--     a revision roll while away, a viewmodel new life, and a late -1 endpoint
+--     resolve are BYTE FOR BYTE identical between the two builds, elided and
+--     unelided, counters and span log included.  The whole divergence is `#J`.
+--     THE REPAIR IS NOT "WIDEN THE CLAIM".  A /4 `#J` is a sidecar no frame
+--     column indexes into, so a dead joint costs 1.19x-1.51x for nothing,
+--     while /5 needs the index kept for identity.  Do NOT simply make `#J`
+--     lazy -- that is what [2.5.0/JLAZY] did and it dropped `#J` from /4
+--     Instant-Replay clips entirely.  `v4codec.py:409` already honours `f` on
+--     `#J`, so the READER is ready for an append-shaped declaration and the
+--     WRITER is not.
+--
+-- THE PRICE, MEASURED — on the repaired first live /4 recording
+-- (11,838,053 B, 1,628 frames, 93.9% of its pose bytes belonging to rigs,
+-- i.e. the WORST case for this feature):
+--   * a part column costs a mean 59.383 B over 184,198 emitted columns
+--   * a joint column costs a mean 51.899-52.310 B — 0.874x, because joint
+--     transforms are LOCAL offsets while part poses are WORLD positions at
+--     ~7,000 studs and the encoder is TEXT, so digit count is byte count
 --   * 109,850 joint-frames where both endpoint slots are present
---   * -> +47.5% of the file with no elision, +32.2% at the rig elision rate
---        that file actually shows (32.154%)
--- CAPTURE_LAYER.md 6 had this at "+58% to +79% on rig columns"; that number
--- was INFERRED from `joints / parts` and priced a joint column at a part
--- column. It is superseded, and the tool that superseded it is in the tree.
+--   * -> +49.09% of the file with no elision, +33.30-33.84% at the rig
+--        elision rate that file actually shows (32.154%)
+-- THIS PARAGRAPH HAS BEEN WRONG TWICE.  BOTH WRONG VERSIONS ARE NAMED HERE SO
+-- THAT NOBODY RESTORES ONE.  CAPTURE_LAYER.md section 6 had "+58% to +79% on
+-- rig columns", INFERRED from `joints / parts`, pricing a joint column at a
+-- part column.  Then price_joints.py 1.1.1 had "60.344 B / 50.219 B / 0.832x
+-- / +47.5% / +32.2%", which counted the `|` separators into the part column
+-- under a docstring saying it did not, and priced the JOINT column from
+-- `#J`'s STATIC BIND OFFSETS rather than from the 109,850 real transforms
+-- sitting in the same directory.  The figures above are TWO INDEPENDENT
+-- re-derivations that agree: adversarial_r15j/reprice_richest.json (51.899 B,
+-- +33.30%) and adversarial_r17j/rederive_joint_price.py ->
+-- R17J_JOINT_PRICE.json (52.310 B, +33.84%); 109,850 / 111,914 / 59.383 B /
+-- 32.154% reproduce EXACTLY between them.  The 0.54-point spread is the
+-- joint-column model, and the decision does not turn on 0.54 points.
+-- THE PRICE IS STRUCTURALLY BLIND TO A DEAD JOINT (MEASURED,
+-- adversarial_r17_drift/measure_churn_frame_cost.py): 100 permanently-absent
+-- joints on a 15-live-joint rig over 9,000 frames cost +359,976 B (+2.487%)
+-- of frame bytes while the joint pose COLUMN COUNT -- the quantity the pricer
+-- counts -- stays flat at 134,940.  The price assumes a STATIC joint graph;
+-- the real file's viewmodel graph churns 6 times inside one revision, and see
+-- the third byte-identity correction above for why that graph now grows.
 --
 -- WHAT IT UNBLOCKS. `Motor6D.Transform` is MEASURED at 0.110 µs against `C0`'s
 -- 1.222 µs — an 11.09x win (VERIFICATION.md 1.5) — and it is dead code today
@@ -678,10 +750,16 @@ local ROCORDER_VERSION = "2.5.0-alpha"
 local REC_FORMAT       = "ROCORDER/4"
 -- [2.5.0/JOINTS] The format string describes the FILE, not the writer. A file
 -- whose frame lines carry a joint section IS a different format and says so;
--- a file recorded with CAPTURE_JOINTS off is byte-for-byte the /4 every
--- existing consumer already reads, and still says ROCORDER/4. Choosing the
--- string from the CONTENT is the only version scheme under which turning the
--- flag off does not strand every tool in the tree.
+-- a file recorded with CAPTURE_JOINTS off has THE FRAME STREAM byte-for-byte
+-- unchanged, and still says ROCORDER/4.
+-- NOT "every constitutive record", and NOT the whole file.  THIS SENTENCE
+-- SAID "every CONSTITUTIVE record" AND THAT IS MEASURED FALSE: the header's
+-- `capturePolicy.jointPosesNote` differs, AND `#J` -- which IS constitutive --
+-- can declare MORE joints than 2.4.4-alpha does, because `_appendNewParts`
+-- calls `_mergeJoints` unconditionally.  See the three-part correction in the
+-- [2.5.0/JOINTS] block at the top of this file; part three is OPEN.
+-- Choosing the string from the CONTENT is still the only version scheme under
+-- which turning the flag off does not strand every tool in the tree.
 local REC_FORMAT_J     = "ROCORDER/5"
 local function _recFormat(cfg)
     return (cfg and cfg.CAPTURE_JOINTS) and REC_FORMAT_J or REC_FORMAT
@@ -5288,6 +5366,13 @@ function Tracker.new()
         tracked  = {},
         pending  = {},
         currentT = 0,
+        -- [2.5.0/JOINTS] THE JOINT ALARM'S COUNTERS. Initialised here rather
+        -- than lazily with `(self.jointCols or 0) + 1`, because a nil that
+        -- reads as zero is indistinguishable from a zero that was measured,
+        -- and `#H` publishes these as a health finding. They are RECORDING
+        -- scoped, not Tracker scoped -- see Tracker:resetRecordingCounters.
+        jointCols  = 0,
+        jointMoved = 0,
         -- ------------------------------------------------------------------
         -- [2.2.0/REVID]  REVISION LEDGER (the D-A / D-B / D2 fix)
         --
@@ -5367,6 +5452,30 @@ function Tracker:reset()
     self.tracked = {}
     self.retired = {}
     table.clear(self.pendingClose)
+end
+
+-- [2.5.0/JOINTS]  PER-RECORDING COUNTERS, RESET AT THE RECORDING BOUNDARY.
+--
+-- `jointCols` / `jointMoved` are the ONLY thing in the format that can say
+-- "the Animator wrote nothing and we recorded N columns of identity per rig
+-- per frame" -- the failure this feature is most likely to have on a real
+-- client, and the one nothing else in the file would reveal. They are
+-- published per file in `#H`.
+--
+-- But the Tracker deliberately OUTLIVES a recording (`local rec = { tracker =
+-- Tracker.new() }` at module scope, so Instant Replay can save a clip of
+-- subjects discovered before Start), and `Tracker:reset` -- which does exist
+-- -- is called NOWHERE. So without this the second recording of a session
+-- reports the first one's joint totals, and an alarm that counts a previous
+-- recording is not an alarm.
+--
+-- Separate from `Tracker:reset` ON PURPOSE: that one drops `tracked` and rolls
+-- every revision, which is exactly what a recording boundary must NOT do (the
+-- IR ring buffer and `redeclareAll` both depend on the entries surviving).
+-- This resets counters and nothing else.
+function Tracker:resetRecordingCounters()
+    self.jointCols  = 0
+    self.jointMoved = 0
 end
 
 -- [2.2.0/REVID] The revision id a FRESH entry for `uid` must open on. 0 the
@@ -5556,6 +5665,34 @@ function Tracker:_setScope(entry, enter, dist, why, debugLog)
             if entry.partLost[i] ~= true then
                 self:_updateSpan(entry, i, true)
                 entry.partLost[i] = true
+            end
+        end
+        -- [2.5.0/JGAP]  THE JOINT HALF OF THE SAME RULE, AND IT IS NOT FREE.
+        --
+        -- The [2.5.0/JOINTS] block in `_entityRecord` used to CLAIM this
+        -- happened by itself: "when a subject leaves scope every part goes
+        -- absent, so every joint goes absent, jLost flips, and the frame on
+        -- return is forced full". That reasoning is wrong, and MEASURED wrong
+        -- (verify_joint_survival.py arm A, 2026-08-18): an out-of-scope entity
+        -- emits NO FRAME AT ALL, so `_entityRecord` never runs, never
+        -- evaluates `live`, and never observes the absence it was supposed to
+        -- infer. `jLost` stayed false across a 30-frame cull gap and the
+        -- return frame spelled out all 3 PARTS while marking both JOINTS
+        -- `unchanged` -- an elision against a pose from before a gap the file
+        -- itself declares with an `#R`. A reader that honours the bit gets a
+        -- stale transform; the part stream took ten rounds to stop doing
+        -- exactly this.
+        --
+        -- So the joint half is set HERE, beside `partLost`, in the one place
+        -- that actually knows a gap happened. One mechanism for the gap, not
+        -- two -- the same argument `partLost` makes two lines up. Joints have
+        -- no presence SPAN (`#S` lives on the slot index space only), so there
+        -- is nothing to close; `jLost` is the whole of it.
+        if self.captureJoints then
+            local jl = entry.rig and entry.rig.joints
+            if jl then
+                entry.jLost = entry.jLost or {}
+                for i = 1, #jl do entry.jLost[i] = true end
             end
         end
         entry.scopeExits = (entry.scopeExits or 0) + 1
@@ -7022,12 +7159,21 @@ function Tracker:_entityRecord(entry, encode, debugLog)
     --              joint that has actually been written. Same rule, same
     --              reason, same three violation paths as [2.2.0/EMITTED].
     --   the gap    a joint is PRESENT only when BOTH its endpoint slots are
-    --              present in THIS frame. That single condition is what makes
-    --              the radius rule and the presence bitmap carry over for
-    --              free: when a subject leaves scope every part goes absent,
-    --              so every joint goes absent, jLost flips, and the frame on
-    --              return is forced full. Nothing interpolates across the gap
-    --              because nothing was written inside it.
+    --              present in THIS frame. That covers a joint whose endpoint
+    --              disappears INSIDE a frame this entity emits.
+    --
+    --              *** IT DOES NOT COVER THE RADIUS GAP, AND THIS COMMENT
+    --              USED TO CLAIM IT DID: "when a subject leaves scope every
+    --              part goes absent, so every joint goes absent, jLost flips,
+    --              and the frame on return is forced full". MEASURED WRONG
+    --              (verify_joint_survival.py arm A, 2026-08-18). An
+    --              out-of-scope entity emits NO FRAME AT ALL, so this function
+    --              never runs, never evaluates `live`, and never observes the
+    --              absence it was supposed to infer: `jLost` stayed false
+    --              across a 30-frame cull gap and the return frame marked both
+    --              joints `unchanged`. The gap is handled where a gap is
+    --              actually known — `Tracker:_setScope`, beside `partLost`,
+    --              tagged [2.5.0/JGAP]. Read that block, not this one. ***
     --
     -- A joint with an endpoint at slot -1 (a Motor6D reaching outside the
     -- tracked set) is PERMANENTLY ABSENT rather than dropped: dropping it
@@ -7779,21 +7925,43 @@ end
 
 function Session:writeHeader(roster, scanStats)
     -- [2.5.0/JOINTS] THE VERSION IS A PROPERTY OF THE FILE. With joints off
-    -- this is byte-for-byte the /4 every existing consumer reads and it still
-    -- says ROCORDER/4. With joints on the frame grammar carries a section a /4
+    -- THE FRAME STREAM is byte-for-byte the /4 every existing consumer reads,
+    -- and it still says ROCORDER/4.
+    -- THIS SAID "every constitutive record" AND THAT IS MEASURED FALSE: the
+    -- header's `capturePolicy` note text differs (nothing keys on it), and
+    -- `#J`, which IS constitutive, can declare MORE joints than 2.4.4-alpha
+    -- does because `_appendNewParts` calls `_mergeJoints` unconditionally.
+    -- See the three-part correction in the [2.5.0/JOINTS] block at the top of
+    -- this file; part three is OPEN. With joints on the frame grammar carries a section a /4
     -- reader cannot parse, so it says ROCORDER/5 AND declares `joints/1` in
     -- requiredFeatures — two independent refusals, because the whole reason
     -- this is a bump and not an "additive" annotation is that a frame's joint
     -- poses are constitutive the moment anything consumes them.
     local jointsOn = self.cfg.CAPTURE_JOINTS == true
+    -- [2.5.0/FEATHOLE]  BUILT BY APPEND, NEVER BY A CONSTRUCTOR WITH
+    -- CONDITIONAL ENTRIES. This was `{ "frame/4", "slots/1", "presence/1",
+    -- elide and "unchanged/1" or nil, jointsOn and "joints/1" or nil }`, and
+    -- with ELIDE_UNCHANGED off and joints ON the fourth entry is nil while the
+    -- fifth is not -- a table with a HOLE. Lua's `#` is then permitted to
+    -- return 3, and JSONEncode is permitted to stop there, silently dropping
+    -- the `joints/1` declaration that is the ENTIRE reason this is a version
+    -- bump: it is what makes an old reader refuse a file it would otherwise
+    -- misparse. MEASURED as a real hole (#t=3, maxKey=5, count=4) by
+    -- verify_joint_survival.py arm D, 2026-08-18. Appending cannot produce a
+    -- hole no matter which conditions fire.
+    local requiredFeatures = { "frame/4", "slots/1", "presence/1" }
+    if self.cfg.ELIDE_UNCHANGED ~= false then
+        requiredFeatures[#requiredFeatures + 1] = "unchanged/1"
+    end
+    if jointsOn then
+        requiredFeatures[#requiredFeatures + 1] = "joints/1"
+    end
     local header = {
         format       = _recFormat(self.cfg),
         formatMajor  = jointsOn and 5 or 4,
         -- A reader that meets an unknown string here MUST REFUSE the file
         -- rather than render something subtly wrong (REPLAY_FORMAT A3/§2.3).
-        requiredFeatures = { "frame/4", "slots/1", "presence/1",
-                             self.cfg.ELIDE_UNCHANGED ~= false and "unchanged/1" or nil,
-                             jointsOn and "joints/1" or nil },
+        requiredFeatures = requiredFeatures,
         recorder     = ROCORDER_VERSION,
         placeId      = self.placeId,
         placeName    = self.placeName,
@@ -8392,16 +8560,30 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     local placeName = lookupGameName(game.PlaceId)
     local metaName  = base .. ".meta.json"
     local duration  = newestT - t0
+    -- [2.5.0/FEATHOLE] Same append-built list as Session:writeHeader, for the
+    -- same reason; an IR clip is written WITHOUT elision so `unchanged/1` is
+    -- never in it, but `joints/1` conditionally is, and a conditional entry in
+    -- a constructor is exactly the hole this rule exists to forbid.
+    local jointsOn = cfg.CAPTURE_JOINTS == true
+    local requiredFeatures = { "frame/4", "slots/1", "presence/1" }
+    if jointsOn then
+        requiredFeatures[#requiredFeatures + 1] = "joints/1"
+    end
     local header = {
         format        = _recFormat(cfg),
-        formatMajor   = 4,
+        -- [2.5.0/FEATHOLE] DERIVED, never a literal. This was a bare `4`
+        -- for the major while `format` came from `_recFormat(cfg)`, so an
+        -- Instant-Replay clip recorded with CAPTURE_JOINTS on declared
+        -- "ROCORDER/5" and major 4 IN THE SAME OBJECT -- a file whose own
+        -- header disagrees about whether a reader may parse it. Both now come
+        -- from one place.
+        formatMajor   = jointsOn and 5 or 4,
         -- An IR clip is written WITHOUT the `unchanged` elision: the ring
         -- buffer holds pre-rendered, self-contained entity rows, so a clip can
         -- never reference a pose that fell out of the window before it was
         -- saved. That costs the clip 16.797% of its part-columns (MEASURED on
         -- Rivals) and buys the guarantee that any window is decodable alone.
-        requiredFeatures = { "frame/4", "slots/1", "presence/1",
-                             cfg.CAPTURE_JOINTS == true and "joints/1" or nil },
+        requiredFeatures = requiredFeatures,
         recorder      = ROCORDER_VERSION,
         placeId       = game.PlaceId,
         placeName     = placeName,
@@ -8470,6 +8652,9 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     -- already how mid-recording appends reach the stream.
     -- ============================================================
     local partsOf, declaredN = {}, {}
+    -- [2.5.0/JLAZY] `#J`, like `#P`, is declared at the width the NEXT FRAME
+    -- ACTUALLY USES. See the long note below declareUpTo.
+    local jointsOf, declaredJ = {}, {}
     for uidStr, p in pairs(rigData.players) do
         local uidN = tonumber(uidStr) or p.userId
         for ri, rv in ipairs(p.revisions or {}) do
@@ -8480,7 +8665,41 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
                           or ((uidN == VIEWMODEL_UID) and "viewmodel" or "player"),
                       rt = rv.rigType, n = p.name, d = p.displayName,
                       src = rv.sourcePath or p.subjectPath })
-            if rv.joints and #rv.joints > 0 then
+            -- [2.5.0/JLAZY]  TWO SHAPES, AND THEY ARE EXCLUSIVE BY
+            -- CONSTRUCTION. A clip must never carry both for the same (u, r).
+            --
+            -- JOINTS ON -- STASHED, NOT EMITTED. `rv.joints` is a LIVE
+            -- REFERENCE to `entry.rig.joints`, which `_mergeJoints` grows in
+            -- place; emitting it here declared the SAVE-time width over rows
+            -- rendered at PUSH time -- the identical defect `#P` was fixed for
+            -- on 2026-08-15, one field over. MEASURED in the first live
+            -- recording: the viewmodel's joint graph went 9 -> 5 -> 6 -> 8 ->
+            -- 11 inside ONE revision, and a clip spanning that growth was
+            -- refused at its first frame ("bitmaps ask for 11 poses, the
+            -- section carries 9"). declareJointsUpTo emits it instead.
+            --
+            -- JOINTS OFF -- EMITTED WHOLE, RIGHT HERE, exactly where 2.4.4 and
+            -- 8814338 emitted it. No frame line on the `/4` path references a
+            -- joint index at all, so there is no width to get wrong; the `#J`
+            -- is pure bind-graph payload and the importer needs it to parent
+            -- the rig. WITHOUT THIS BRANCH A `/4` CLIP CARRIES ZERO `#J`,
+            -- because `e.jn` is nil on every `/4` row and the lazy declarer
+            -- below is gated on it -- so a viewmodel imports as loose parts
+            -- and a player rig on a name-guessed 15-link skeleton with no
+            -- captured C0/C1. MEASURED by driving this exact region in a Lua
+            -- VM against all three builds: 2.4.4 and 8814338 emit E,J,P and
+            -- the working tree emitted E,P
+            -- (evidence/replay/recorder_v2/joints_r16h/verify_ir_declare.py
+            -- arm 1, 2026-08-18).
+            --
+            -- `cfg.CAPTURE_JOINTS` is re-read HERE rather than reusing the
+            -- header's `jointsOn` local 90 lines up, so which shape this block
+            -- writes is decidable from the declaration region alone -- which
+            -- is what lets a gate drive BOTH branches of it. The bug above was
+            -- invisible for exactly as long as no gate could.
+            jointsOf[uidN .. "/" .. r] = rv.joints or {}
+            if cfg.CAPTURE_JOINTS ~= true
+               and rv.joints and #rv.joints > 0 then
                 rc("J", { u = uidN, r = r, t = rv.fromT or 0, j = rv.joints })
             end
             if rv.toT ~= nil then rc("C", { u = uidN, r = r, t = rv.toT }) end
@@ -8506,6 +8725,39 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
         rc("P", { u = uidN, r = r, t = tRel, f = have, p = ps })
         declaredN[key] = want
     end
+    -- [2.5.0/JLAZY]  THE SAME RULE ON THE JOINT INDEX SPACE.
+    --
+    -- Declare joints [have+1 .. want] for (u, r) straight before the frame
+    -- line that references them, carrying the append offset `f` exactly as
+    -- `#P` does. `want` is the buffered record's OWN `e.jn`, set by
+    -- `_entityRecord` at PUSH time, so the width is recoverable exactly and
+    -- never inferred from a table that has since grown.
+    --
+    -- A joint index with no entry in `jointsOf` gets a PLACEHOLDER rather than
+    -- being skipped: skipping would renumber every joint after it, and joint
+    -- identity IS the index ([2.5.0/JIDENT]). The placeholder declares both
+    -- endpoints as slot -1, which is the format's existing "reaches outside
+    -- the tracked set" encoding -- honest about naming nothing rather than
+    -- inventing a name. This can only fire when the clip window filter dropped
+    -- the revision, the same case declareUpTo's part placeholder covers.
+    local function declareJointsUpTo(uidN, r, want, tRel)
+        local key = uidN .. "/" .. r
+        local have = declaredJ[key] or 0
+        if want <= have then return end
+        local all = jointsOf[key] or {}
+        local js = {}
+        for i = have + 1, want do
+            js[#js + 1] = all[i] or {
+                name = "joint" .. tostring(i - 1),
+                part0Slot = -1, part1Slot = -1,
+                part0 = "?", part1 = "?",
+                c0 = { 0,0,0, 1,0,0, 0,1,0, 0,0,1 },
+                c1 = { 0,0,0, 1,0,0, 0,1,0, 0,0,1 },
+            }
+        end
+        rc("J", { u = uidN, r = r, t = tRel, f = have, j = js })
+        declaredJ[key] = want
+    end
     for _, f in ipairs(kept) do
         local sl = f.slots or 1
         local tRel = f.t - t0
@@ -8513,6 +8765,18 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
             local e = f.snapshot[i]
             if not e.cam and e.uid and e.n and e.n > 0 then
                 declareUpTo(e.uid, e.rev or 0, e.n, math.max(0, tRel))
+                -- [2.5.0/JLAZY] THE JOINTS-ON SHAPE ONLY. `e.jn` is nil on
+                -- every `/4` row, so this used to be "a single nil test on the
+                -- path a joints-off clip takes" -- true, and it was also the
+                -- whole bug: a nil test is not a policy, and it silently
+                -- deleted the `/4` bind graph that was emitted eagerly for two
+                -- versions. The flag is now tested EXPLICITLY, beside the
+                -- eager emit it is exclusive with, so neither shape can be
+                -- reached by accident.
+                if cfg.CAPTURE_JOINTS == true and e.jn and e.jn > 0 then
+                    declareJointsUpTo(e.uid, e.rev or 0, e.jn,
+                                      math.max(0, tRel))
+                end
             end
         end
         -- Every row in a clip is `e.full` — presence bitmap only, every present
@@ -8665,6 +8929,10 @@ function rec:Start()
     -- The Session needs the Tracker to report discovery / streaming state into
     -- the health records and the meta sidecar. Set BEFORE writeHeader.
     self.session.tracker = self.tracker
+    -- [2.5.0/JOINTS] The Tracker outlives the recording; its joint alarm must
+    -- not. Reset BEFORE writeHeader so the `#H` in THIS file can only ever
+    -- report columns THIS file contains.
+    self.tracker:resetRecordingCounters()
     -- Force a discovery pass on the next tick rather than waiting out
     -- DISCOVER_INTERVAL, so a short recording still contains subjects.
     self.tracker.scanAt = 0
