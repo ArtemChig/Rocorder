@@ -39,6 +39,11 @@
 --                additive, and putting it there would make every 2.0–2.3 file
 --                retroactively under-declared.
 --         <ent>  <uid>~<rev>~<presence>~<unchanged>:<pose>|<pose>|...
+--                [^<jpresence>~<junchanged>:<jpose>|<jpose>|...]
+--                  the `^` JOINT SECTION exists ONLY in ROCORDER/5 files —
+--                  those that declare "joints/1" in requiredFeatures. See the
+--                  2.5.0-alpha block below. "^" is in neither base64url nor
+--                  the separator set (";", ":", "|", "~", "*", ",", "!").
 --                  rev        revision (life) counter for this uid, 0-based
 --                  presence   base64url bitmap over the revision's slot table;
 --                             EMPTY means "every declared slot is present"
@@ -99,6 +104,74 @@
 --     both on the sample clock and logs the skew it used to hide.
 -- A /3 reader MUST refuse a /4 file: the `format` string changed AND frame
 -- lines now start with `F` instead of `t=`, so a /3 scanner finds zero frames.
+--
+-- ===========================================================================
+-- 2.5.0-alpha — ROCORDER/5: PER-JOINT POSE CAPTURE.  [2.5.0/JOINTS]
+--
+-- WHAT IT IS. With `CAPTURE_JOINTS` on, every entity token carries a second
+-- section after a `^`, built on the JOINT index space with the same four
+-- mechanics as the part section:
+--
+--     <uid>~<rev>~<presence>~<unchanged>:<poses>^<jpresence>~<junchanged>:<jposes>
+--
+-- A joint's identity is its INDEX in that (uid, rev)'s `#J` `j` array. A joint
+-- pose is `Motor6D.Transform`, encoded by the same `%.<pos>f`/`%.<rot>f`
+-- encoder as a part pose.
+--
+-- WHY IT IS A BUMP AND NOT AN ANNOTATION. A frame's joint poses are
+-- CONSTITUTIVE the moment anything consumes them, so a /4 reader must refuse a
+-- file that has them. Two independent refusals: `format` becomes
+-- "ROCORDER/5", and `requiredFeatures` gains "joints/1". With the flag OFF the
+-- file is byte-for-byte the /4 it always was and still says ROCORDER/4 — the
+-- version describes the FILE, not the writer, which is the only scheme under
+-- which turning the flag off does not strand every tool in the tree.
+--
+-- THE PRICE, MEASURED — evidence/replay/recorder_v2/price_joints.py 1.1.1 on
+-- the repaired first live /4 recording (11,838,053 B, 1,628 frames, 93.9% of
+-- its pose bytes belonging to rigs, i.e. the WORST case for this feature):
+--   * a part column costs a mean 60.344 B over 184,198 emitted columns
+--   * a joint column costs a mean 50.219 B — 0.832x, because joint transforms
+--     are LOCAL offsets while part poses are WORLD positions at ~7,000 studs
+--     and the encoder is TEXT, so digit count is byte count
+--   * 109,850 joint-frames where both endpoint slots are present
+--   * -> +47.5% of the file with no elision, +32.2% at the rig elision rate
+--        that file actually shows (32.154%)
+-- CAPTURE_LAYER.md 6 had this at "+58% to +79% on rig columns"; that number
+-- was INFERRED from `joints / parts` and priced a joint column at a part
+-- column. It is superseded, and the tool that superseded it is in the tree.
+--
+-- WHAT IT UNBLOCKS. `Motor6D.Transform` is MEASURED at 0.110 µs against `C0`'s
+-- 1.222 µs — an 11.09x win (VERIFICATION.md 1.5) — and it is dead code today
+-- for exactly one reason: the motion stream carries no joint data, so the
+-- editor has nothing to write into it. With joints in the stream that playback
+-- path becomes live, and D-2's final version (full keyframe animation on
+-- everything) has the angles it needs instead of only world-space part
+-- CFrames.
+--
+-- WHAT IS NOT PROVEN, and it is the one that can make this feature silently
+-- worthless: whether `Motor6D.Transform` READS BACK as the animated pose on a
+-- live client. It is written by the Animator; nothing here has ever run in a
+-- client. If it reads identity, this writes 15 columns of nothing per rig per
+-- frame and every other counter in the file looks healthy. That is why the
+-- `#H` record carries `joints.cols` AND `joints.moved` — on the first live /5
+-- recording, `cols > 0 and moved == 0` is the feature being broken, said by
+-- the artifact, with no inference required.
+--
+-- A NOTE ON THE FREE ALTERNATIVE, because it was measured and rejected rather
+-- than missed. `Part1.CFrame = Part0.CFrame . C0 . Transform . C1^-1`, and
+-- `#J` already carries C0 and C1 while the two endpoint parts are already
+-- ordinary columns — so the joint transform is DERIVABLE from any existing /4
+-- file at zero added bytes. MEASURED (recorder_v2/derive_joints.py 1.0.1) on
+-- the first live recording: 109,850 samples, rigidity residual 5.321e-08, and
+-- on limb joints 69.27% of derived translations under 1e-3 studs and 92.04%
+-- under 1e-2 — a wrong C0/C1 convention would put EVERY sample at the limb
+-- offset, so the algebra is confirmed. But 1.97% of limb samples exceed one
+-- stud, concentrated in six contiguous time runs on one revision (max 136.905
+-- studs), and the viewmodel is 67% above 1e-2: wherever a game WRITES C0 at
+-- runtime the `#J` bind offsets are stale and the derivation is confidently,
+-- rigidly wrong. Derivation is kept as a cross-check and as the only route for
+-- the /4 files that already exist. It is not the capture design.
+-- ===========================================================================
 --
 -- ===========================================================================
 -- 2.2.0-alpha — REVISION IDENTITY FIX (D-A / D-B / D2). READ THIS BEFORE
@@ -322,12 +395,29 @@
 --                     the claim instead
 --       symbols: _capturePolicy, discoveryScanRadiusStuds, outOfRadius,
 --                originMode
+--   [2.5.0/JOINTS]    ROCORDER/5. Per-joint `Motor6D.Transform` in a `^`
+--                     section of each entity token, behind CAPTURE_JOINTS.
+--                     The format string and requiredFeatures both change so a
+--                     /4 reader refuses the file; with the flag off the bytes
+--                     are the /4 they always were
+--       symbols: CAPTURE_JOINTS, _recFormat, REC_FORMAT_J, jointInsts,
+--                jEmitted, jointCols, jointMoved, jointColumns
+--   [2.5.0/JIDENT]    the joint INDEX is an identity and is append-only.
+--                     Tracker:_mergeJoints keeps every index a previous
+--                     collection established, refines in place and appends;
+--                     a vanished joint keeps its index and reports absent.
+--                     Without it a re-emitted `#J` could reorder the array and
+--                     silently redefine every joint column already written —
+--                     D-B, one index space over
+--       symbols: _mergeJoints, _jointKey, jointInsts
 --
--- WHAT 2.3.0 DOES NOT DO, stated so nobody reads it into the list above:
---   * no per-joint pose is written. `#J` is the bind graph, exactly as before.
---     Full keyframe animation (D-2's final version) needs a /5 record; the
---     price is worked out from the survey's real Motor6D counts in
---     CAPTURE_LAYER.md section 6, and it was deliberately NOT built.
+-- WHAT 2.5.0 DOES NOT DO, stated so nobody reads it into the list above:
+--   * it does not know that `Motor6D.Transform` reads back as the animated
+--     pose on a live client. Nothing here has ever run in a client. The `#H`
+--     `joints.cols` / `joints.moved` pair exists so the FIRST live /5
+--     recording answers that out loud instead of looking healthy.
+--   * no importer reads the `^` section yet. The flag is OFF by default and
+--     the file only becomes /5 when a user turns it on.
 --   * nothing here has run in a live client. The offline harness drives the
 --     real functions, extracted from this file by text, in a Luau VM.
 --
@@ -584,8 +674,18 @@
 -- `verify_capture_layer.py` ARM 6 is the second site and asserts the key is
 -- ABSENT, so re-adding a self-certifying literal turns it red.
 -- NOT PROVEN: nothing in 2.4.x has run in a live client.
-local ROCORDER_VERSION = "2.4.4-alpha"
+local ROCORDER_VERSION = "2.5.0-alpha"
 local REC_FORMAT       = "ROCORDER/4"
+-- [2.5.0/JOINTS] The format string describes the FILE, not the writer. A file
+-- whose frame lines carry a joint section IS a different format and says so;
+-- a file recorded with CAPTURE_JOINTS off is byte-for-byte the /4 every
+-- existing consumer already reads, and still says ROCORDER/4. Choosing the
+-- string from the CONTENT is the only version scheme under which turning the
+-- flag off does not strand every tool in the tree.
+local REC_FORMAT_J     = "ROCORDER/5"
+local function _recFormat(cfg)
+    return (cfg and cfg.CAPTURE_JOINTS) and REC_FORMAT_J or REC_FORMAT
+end
 local RIG_FORMAT       = "ROCORDER-RIG/4"
 local META_FORMAT      = "ROCORDER-META/2"
 
@@ -986,6 +1086,31 @@ local SETTING_DEFS = {
         .. "recorder's ONLY entity sources were Players:GetPlayers() and one "
         .. "viewmodel, so an NPC or a vehicle was structurally invisible and "
         .. "every scale number this project has was a players-only lower bound.",
+      group="Sources" },
+    -- [2.5.0/JOINTS]  PER-JOINT POSE CAPTURE.  DEFAULT OFF, and the default is
+    -- the honest one: turning this on changes the FORMAT STRING to ROCORDER/5
+    -- and adds a required feature, so every /4 reader refuses the file. It is
+    -- opt-in until the importer reads it.
+    --
+    -- THE PRICE, MEASURED, not estimated — evidence/replay/recorder_v2/
+    -- price_joints.py 1.1.1 on the repaired first live /4 recording
+    -- (11,838,053 B, 1,628 frames, 93.9% of its pose bytes belonging to rigs,
+    -- i.e. the WORST CASE for this feature):
+    --     a part column costs a mean 60.344 B over 184,198 emitted columns
+    --     a joint column costs a mean 50.219 B  (0.832x — joint transforms are
+    --       LOCAL offsets, part poses are WORLD positions at ~7,000 studs, and
+    --       the encoder is %.3f/%.5f TEXT, so digit count IS byte count)
+    --     109,850 joint-frames where both endpoint slots are present
+    --     -> +47.5% of the file with no elision, +32.2% at the rig elision
+    --        rate this file actually shows (32.154%)
+    -- On a world-heavy recording the surcharge is far smaller, because it
+    -- lands only on entities that HAVE a joint graph.
+    { key="CAPTURE_JOINTS",   type="bool", default=false, label="Joint rotations",
+      desc="Record each Motor6D's Transform every tick, alongside the part "
+        .. "poses. Needed for keyframe animation editing and for the "
+        .. "Motor6D.Transform playback path (11.09x cheaper than C0). "
+        .. "MAKES THE FILE ROCORDER/5 — a /4 reader will refuse it. "
+        .. "Costs +32% to +48% of the stream on an all-rig recording.",
       group="Sources" },
 }
 
@@ -4065,12 +4190,27 @@ end
 -- A slot of -1 means the Motor6D points at something outside our slot table
 -- (it happens — a Motor6D endpoint can live outside the character). That is
 -- LOGGED, not silently papered over.
+-- [2.5.0/JOINTS] Returns TWO parallel arrays: the serialisable joint records
+-- (which go into `#J` and the `.rig.json`) and the live `Motor6D` Instances at
+-- the same indices (which never leave memory — an Instance inside `rig.joints`
+-- would make `HttpService:JSONEncode` throw at the first `#J`).
+--
+-- THE INDEX IS THE JOINT'S IDENTITY once joint columns exist, exactly as the
+-- SLOT is a part's identity, so this function's walk order is no longer a free
+-- choice. `GetDescendants()` order is not contracted, and this list is
+-- RE-COLLECTED whenever parts are appended or a late joint graph arrives. Two
+-- collections that disagree on order would redefine what index 5 means inside
+-- one revision — which is D-B, in the joint index space, and it is the exact
+-- defect this project spent ten rounds removing from the part stream. The
+-- ordering is therefore imposed by `Tracker:_mergeJoints`, which keeps every
+-- index a previous collection established and APPENDS anything new; this
+-- function only has to be complete, not ordered.
 local function collectJoints(container, refs, debugLog, uid)
     local slotOf, nameOf = {}, {}
     for i, r in ipairs(refs) do
         if r.inst then slotOf[r.inst] = i - 1; nameOf[r.inst] = r.name end
     end
-    local joints, unresolved = {}, 0
+    local joints, insts, unresolved = {}, {}, 0
     for _, dsc in ipairs(container:GetDescendants()) do
         if dsc:IsA("Motor6D") then
             local p0, p1 = dsc.Part0, dsc.Part1
@@ -4086,6 +4226,7 @@ local function collectJoints(container, refs, debugLog, uid)
                     c0        = { dsc.C0:GetComponents() },
                     c1        = { dsc.C1:GetComponents() },
                 }
+                insts[#insts + 1] = dsc
             end
         end
     end
@@ -4093,7 +4234,7 @@ local function collectJoints(container, refs, debugLog, uid)
         debugLog(fmt("uid=%s %d of %d Motor6D endpoints are NOT tracked slots "
             .. "(recorded as slot -1)", tostring(uid), unresolved, #joints))
     end
-    return joints
+    return joints, insts
 end
 
 local function captureViewmodelRig(vmodel)
@@ -4130,8 +4271,12 @@ local function captureViewmodelRig(vmodel)
             refs[#refs + 1] = { name = nm, inst = desc }
         end
     end
-    rig.joints = collectJoints(vmodel, refs, nil, VIEWMODEL_UID)
-    return rig, refs
+    local _ji
+    rig.joints, _ji = collectJoints(vmodel, refs, nil, VIEWMODEL_UID)
+    -- [2.5.0/JOINTS] third return: the live Motor6D Instances, index-parallel
+    -- to rig.joints. They must NOT go inside rig.joints — that table is
+    -- JSONEncoded into `#J` and the .rig.json, and an Instance there throws.
+    return rig, refs, _ji
 end
 
 local function captureRig(player)
@@ -4264,8 +4409,13 @@ local function captureRig(player)
             .. "%s (game-replaced body part meshes)", applied, player.Name))
     end
 
-    rig.joints = collectJoints(char, refs, nil, player.UserId)
-    return rig, refs
+    -- [2.5.0/JOINTS] third return: the live Motor6D Instances, index-parallel
+    -- to rig.joints. They are deliberately NOT a field of `rig` — that table
+    -- is JSONEncoded into `#J` and the .rig.json, and an Instance in it makes
+    -- HttpService:JSONEncode throw on the first declaration drain.
+    local _jointInsts
+    rig.joints, _jointInsts = collectJoints(char, refs, nil, player.UserId)
+    return rig, refs, _jointInsts
 end
 
 ----------------------------------------------------------------
@@ -4916,13 +5066,16 @@ function Subjects.captureRig(cand, uid)
         rig.parts[#rig.parts + 1] = partInfo(p, nm)
         refs[#refs + 1] = { name = nm, inst = p }
     end
-    -- Joints are captured for the SIDECAR only. No joint POSE is written to
-    -- any frame in ROCORDER/4 — see the jointPoses hole in CAPTURE_LAYER.md 6.
+    -- [2.5.0/JOINTS] Until 2.4.x joints were captured for the SIDECAR only and
+    -- no joint POSE reached any frame. With CAPTURE_JOINTS on, this same graph
+    -- is the index space for the frame's joint columns, so the Instances come
+    -- back with it.
     local jointRoot = (cand.anchor:IsA("Model") and cand.anchor) or nil
+    local _ji
     if jointRoot then
-        rig.joints = collectJoints(jointRoot, refs, nil, uid)
+        rig.joints, _ji = collectJoints(jointRoot, refs, nil, uid)
     end
-    return rig, refs
+    return rig, refs, _ji
 end
 
 -- [2.3.0/STREAM]  What the client could actually SEE when this file was made.
@@ -5533,7 +5686,11 @@ function Tracker:_appendNewParts(entry, char, encode, debugLog)
         -- The joint graph is keyed on slot index, so appending slots can make
         -- previously-unresolvable (-1) endpoints resolvable. Re-collect and
         -- re-declare; a later #J for the same (u,r) supersedes the earlier one.
-        entry.rig.joints = collectJoints(char, entry.refs, debugLog, entry.uid)
+        -- [2.5.0/JIDENT] THROUGH _mergeJoints, never by assignment: the fresh
+        -- list's ORDER is whatever GetDescendants() produced this time, and an
+        -- established joint index may not be renumbered.
+        local fj, fi = collectJoints(char, entry.refs, debugLog, entry.uid)
+        self:_mergeJoints(entry, fj, fi, debugLog)
         entry.declJoints = true
     end
     return added
@@ -5593,6 +5750,83 @@ end
 -- delivered `rivGAP300.rig.json`.
 local JOINT_RETRY_MAX = 15   -- ~15 s at the 1 Hz rescan throttle
 
+-- ---------------------------------------------------------------------------
+-- [2.5.0/JIDENT]  THE JOINT INDEX IS AN IDENTITY, AND IT IS APPEND-ONLY.
+--
+-- Once a frame line carries a joint column, index `i` in `#J`'s `j` array is
+-- the ONLY thing that says which joint that column belongs to. `#J` is
+-- re-emitted whole (`drainDeclarations` sinks `j = e.rig.joints`) every time
+-- `_appendNewParts` or `_retryJoints` re-collects, and `collectJoints` builds
+-- its list from `GetDescendants()`, whose order is not contracted. So without
+-- this function a second `#J` inside one revision could reorder the array and
+-- every joint column written before it would silently mean a different joint.
+--
+-- That is D-B — "slots 5/6/7 changed MEANING inside revision 0" — one index
+-- space over. The part stream's answer was: a slot table GROWS, never
+-- redefines. This is the same answer for joints:
+--
+--   * a joint already at index i STAYS at index i; its `c0`/`c1`/slot fields
+--     are UPDATED in place, because a late `_appendNewParts` is exactly how a
+--     -1 endpoint becomes a real slot and that refinement must land;
+--   * a joint the previous collection did not have is APPENDED;
+--   * a joint that has DISAPPEARED keeps its index and is reported ABSENT in
+--     the joint presence bitmap. It is never removed, because removing it
+--     would renumber everything after it.
+--
+-- IDENTITY KEY, in order of preference:
+--   1. the live `Motor6D` Instance, when the previous collection's instance is
+--      still the same object. Exact, and free.
+--   2. `name .. "\0" .. part0 .. "\0" .. part1` using the REF NAMES, which
+--      `uniqueName` already guarantees unique within a rig. This is what
+--      survives a Motor6D being destroyed and rebuilt by the game — common on
+--      weapon swaps, which is precisely when `_appendNewParts` fires.
+-- A joint whose key collides with one already claimed this pass is appended
+-- rather than merged, so a duplicate can never steal an established index.
+local function _jointKey(j)
+    return tostring(j.name) .. "\0" .. tostring(j.part0) .. "\0" .. tostring(j.part1)
+end
+
+function Tracker:_mergeJoints(entry, fresh, freshInsts, debugLog)
+    fresh = fresh or {}
+    freshInsts = freshInsts or {}
+    local old      = entry.rig.joints or {}
+    local oldInsts = entry.jointInsts or {}
+    if #old == 0 then
+        entry.rig.joints  = fresh
+        entry.jointInsts  = freshInsts
+        return #fresh, 0
+    end
+    local byInst, byKey = {}, {}
+    for i, j in ipairs(old) do
+        if oldInsts[i] then byInst[oldInsts[i]] = i end
+        local k = _jointKey(j)
+        if byKey[k] == nil then byKey[k] = i end
+    end
+    local claimed, updated, appended = {}, 0, 0
+    for fi, j in ipairs(fresh) do
+        local inst = freshInsts[fi]
+        local at = (inst and byInst[inst]) or byKey[_jointKey(j)]
+        if at and not claimed[at] then
+            claimed[at] = true
+            old[at] = j                       -- refine in place, keep the index
+            oldInsts[at] = inst
+            updated += 1
+        else
+            old[#old + 1] = j
+            oldInsts[#old] = inst
+            appended += 1
+        end
+    end
+    entry.rig.joints = old
+    entry.jointInsts = oldInsts
+    if appended > 0 and debugLog then
+        debugLog(fmt("uid=%s joint graph grew %d -> %d (%d refined in place, "
+            .. "%d appended); no existing joint index was renumbered",
+            tostring(entry.uid), #old - appended, #old, updated, appended))
+    end
+    return updated, appended
+end
+
 function Tracker:_retryJoints(entry, char, debugLog)
     if not char then return false end
     local rig = entry.rig
@@ -5614,8 +5848,8 @@ function Tracker:_retryJoints(entry, char, debugLog)
         end
         return false
     end
-    local okCollect, joints = pcall(collectJoints, char, entry.refs, debugLog,
-                                    entry.uid)
+    local okCollect, joints, jinsts = pcall(collectJoints, char, entry.refs,
+                                            debugLog, entry.uid)
     if not okCollect or not joints or #joints == 0 then
         if entry.jointRetries == JOINT_RETRY_MAX and debugLog then
             debugLog(fmt("uid=%s JOINT RETRY gave up after %d attempts — "
@@ -5625,7 +5859,11 @@ function Tracker:_retryJoints(entry, char, debugLog)
         end
         return false
     end
-    rig.joints = joints
+    -- [2.5.0/JIDENT] `rig.joints` is empty on this path by the guard at the
+    -- top, so the merge degenerates to an assignment — but it is still routed
+    -- through it so there is exactly ONE place that writes `rig.joints` on a
+    -- tracked entry, and adding a second one later cannot forget the rule.
+    self:_mergeJoints(entry, joints, jinsts, debugLog)
     -- The joint graph is late, so the stream's `#J` for this (uid, rev) has to
     -- be re-issued; `drainDeclarations` supersedes the earlier one.
     entry.declJoints = true
@@ -5924,6 +6162,15 @@ function Tracker:_initSpans(entry, refs, encode)
     -- a slot that has never been written is `changed` no matter what any
     -- other bookkeeping says.
     entry.emitted   = {}
+    -- [2.5.0/JOINTS] The joint index space is scoped to the revision exactly
+    -- as the slot space is, and for the same reason: a respawn builds new
+    -- Motor6D Instances, so joint 5 of life 1 and joint 5 of life 2 are
+    -- different joints. Clearing these here is what makes the first frame of a
+    -- new life write a FULL joint row — `jEmitted` empty means every joint is
+    -- `changed`, which is [2.2.0/EMITTED]'s rule one, in the joint space.
+    entry.jEmitted  = {}
+    entry.jLast     = {}
+    entry.jLost     = {}
     for i, r in ipairs(refs) do
         if r.inst then
             entry.known[r.inst] = true
@@ -6161,7 +6408,8 @@ end
 -- stayed in the rig forever and the new life's accessories were appended on
 -- top, producing the "messy single rig with everything" the user reported.
 function Tracker:_rebuildRefs(entry, player, encode, debugLog)
-    local ok, newRig, newRefs = pcall(captureRig, player)
+    -- [2.5.0/JOINTS] the third return is the index-parallel Motor6D list.
+    local ok, newRig, newRefs, newJInsts = pcall(captureRig, player)
     if not ok or not newRig or not newRefs then return end
 
     -- Snapshot the closing life into history (with its parts' presence spans
@@ -6185,6 +6433,7 @@ function Tracker:_rebuildRefs(entry, player, encode, debugLog)
 
     -- Fresh state for the new life.
     entry.rig         = newRig
+    entry.jointInsts  = newJInsts   -- [2.5.0/JOINTS]
     entry.refs        = newRefs
     entry.last        = {}
     entry.known       = {}
@@ -6237,7 +6486,8 @@ function Tracker:ensure(player, encode, debugLog)
         return nil  -- try again next tick
     end
 
-    local ok, rig, refs = pcall(captureRig, player)
+    -- [2.5.0/JOINTS] the third return is the index-parallel Motor6D list.
+    local ok, rig, refs, jointInsts = pcall(captureRig, player)
     if not ok or not rig then
         if debugLog then
             debugLog(fmt("captureRig FAILED for uid=%d (%s) err=%s",
@@ -6250,6 +6500,8 @@ function Tracker:ensure(player, encode, debugLog)
         uid = uid,
         displayName = player.DisplayName or player.Name,
         rig = rig, refs = refs, last = {},
+        -- [2.5.0/JOINTS] index-parallel to rig.joints, never inside it.
+        jointInsts = jointInsts,
         char = player.Character, known = {},
         ticks = 0, culledTicks = 0,
         hadChar = true, partLost = {}, rangeIn = true,
@@ -6341,7 +6593,8 @@ function Tracker:ensureSubject(cand, encode, debugLog)
         self.subjectUid[seed] = uid
     end
 
-    local ok, rig, refs = pcall(Subjects.captureRig, cand, uid)
+    -- [2.5.0/JOINTS] the third return is the index-parallel Motor6D list.
+    local ok, rig, refs, jointInsts = pcall(Subjects.captureRig, cand, uid)
     if not ok or not rig or #rig.parts == 0 then
         if debugLog then
             debugLog(fmt("SUBJECT capture FAILED for %s (%s): %s",
@@ -6354,6 +6607,8 @@ function Tracker:ensureSubject(cand, encode, debugLog)
         uid = uid,
         displayName = cand.name,
         rig = rig, refs = refs, last = {},
+        -- [2.5.0/JOINTS] index-parallel to rig.joints, never inside it.
+        jointInsts = jointInsts,
         char = cand.anchor, known = {},
         ticks = 0, culledTicks = 0,
         hadChar = true, partLost = {}, rangeIn = true,
@@ -6499,7 +6754,8 @@ function Tracker:ensureViewmodel(vmodel, encode, debugLog)
     if entry and entry.char == vmodel then return entry end
 
     -- Either first sighting or a Model swap. Capture fresh.
-    local rig, refs = captureViewmodelRig(vmodel)
+    -- [2.5.0/JOINTS] the third return is the index-parallel Motor6D list.
+    local rig, refs, jointInsts = captureViewmodelRig(vmodel)
     if not rig or not refs then return nil end
 
     if entry then
@@ -6519,6 +6775,7 @@ function Tracker:ensureViewmodel(vmodel, encode, debugLog)
         entry.lifeHistory[#entry.lifeHistory + 1] = closedLife
         self:_rollRevision(entry, closeT)
         entry.rig         = rig
+        entry.jointInsts  = jointInsts   -- [2.5.0/JOINTS]
         entry.refs        = refs
         entry.last        = {}
         entry.known       = {}
@@ -6538,6 +6795,8 @@ function Tracker:ensureViewmodel(vmodel, encode, debugLog)
             uid = VIEWMODEL_UID,
             displayName = "POV",
             rig = rig, refs = refs, last = {},
+        -- [2.5.0/JOINTS] index-parallel to rig.joints, never inside it.
+        jointInsts = jointInsts,
             char = vmodel, known = {},
             ticks = 0, culledTicks = 0,
             hadChar = true, partLost = {}, rangeIn = true,
@@ -6596,7 +6855,8 @@ end
 function Tracker:_viewmodelNewLife(entry, encode, debugLog)
     local container = entry.char
     if not container or not container.Parent then return false end
-    local rig, refs = captureViewmodelRig(container)
+    -- [2.5.0/JOINTS] the third return is the index-parallel Motor6D list.
+    local rig, refs, jointInsts = captureViewmodelRig(container)
     if not rig or not refs or #refs == 0 then return false end
 
     local closeT = self.currentT or (entry.lifeFromT or 0)
@@ -6613,6 +6873,7 @@ function Tracker:_viewmodelNewLife(entry, encode, debugLog)
     }
     self:_rollRevision(entry, closeT)
     entry.rig         = rig
+    entry.jointInsts  = jointInsts   -- [2.5.0/JOINTS]
     entry.refs        = refs
     entry.last        = {}
     entry.known       = {}
@@ -6745,19 +7006,110 @@ function Tracker:_entityRecord(entry, encode, debugLog)
             self:_updateSpan(entry, i, lost)
         end
     end
+    -- ----------------------------------------------------------------------
+    -- [2.5.0/JOINTS]  THE JOINT SECTION.
+    --
+    -- Deliberately built with the SAME four mechanics as the part section
+    -- above, on the joint index space instead of the slot space, because the
+    -- brief for this feature was that a joint stream which cannot say WHICH
+    -- joint, or which breaks when a subject leaves the radius and comes back,
+    -- repeats the defect that took ten rounds to remove from the part stream:
+    --
+    --   identity   index into `#J`'s `j` array, held stable and append-only by
+    --              Tracker:_mergeJoints [2.5.0/JIDENT].
+    --   presence   jPresent[i], its own bitmap over the joint index space.
+    --   emitted    jEmitted[i] — an `unchanged` bit may only be set for a
+    --              joint that has actually been written. Same rule, same
+    --              reason, same three violation paths as [2.2.0/EMITTED].
+    --   the gap    a joint is PRESENT only when BOTH its endpoint slots are
+    --              present in THIS frame. That single condition is what makes
+    --              the radius rule and the presence bitmap carry over for
+    --              free: when a subject leaves scope every part goes absent,
+    --              so every joint goes absent, jLost flips, and the frame on
+    --              return is forced full. Nothing interpolates across the gap
+    --              because nothing was written inside it.
+    --
+    -- A joint with an endpoint at slot -1 (a Motor6D reaching outside the
+    -- tracked set) is PERMANENTLY ABSENT rather than dropped: dropping it
+    -- would renumber the joints after it. MEASURED on the first live /4
+    -- recording: zero joints in that file have a -1 endpoint, so this is a
+    -- correctness path, not a common one.
+    local jn, jPresent, jChanged, jPoses, jFlat, jnf, jAnyAbsent = 0, nil, nil, nil, nil, 0, false
+    if self.captureJoints then
+        local jl = entry.rig.joints or {}
+        jn = #jl
+        jPresent, jChanged, jPoses, jFlat = {}, {}, {}, {}
+        entry.jEmitted = entry.jEmitted or {}
+        entry.jLast    = entry.jLast or {}
+        entry.jLost    = entry.jLost or {}
+        local insts = entry.jointInsts or {}
+        for i = 1, jn do
+            local j  = jl[i]
+            local mi = insts[i]
+            local s0 = (j.part0Slot or -1) + 1     -- #J is 0-based, present is 1-based
+            local s1 = (j.part1Slot or -1) + 1
+            local live = mi ~= nil and mi.Parent ~= nil
+                     and s0 >= 1 and s1 >= 1
+                     and present[s0] == true and present[s1] == true
+            if not live then
+                jAnyAbsent = true
+                jPresent[i] = false
+                jChanged[i] = false
+            else
+                local s = encode(mi.Transform)
+                jPresent[i] = true
+                jChanged[i] = (not entry.jEmitted[i])
+                           or (entry.jLost[i] ~= false)
+                           or (s ~= entry.jLast[i])
+                entry.jLast[i]    = s
+                entry.jEmitted[i] = true
+                jPoses[i] = s
+                jnf += 1; jFlat[jnf] = s
+                -- LOUDNESS, and it is the whole reason this counter exists.
+                -- Motor6D.Transform is written by the Animator; if it reads
+                -- back as identity on a live client this feature records
+                -- 15 columns of nothing per rig per frame and NOTHING else in
+                -- the file would say so. The `#H` record carries both totals
+                -- so the FIRST live recording answers the question out loud.
+                self.jointCols = (self.jointCols or 0) + 1
+                if s ~= self.identityPose then
+                    self.jointMoved = (self.jointMoved or 0) + 1
+                end
+            end
+            if (not live) ~= entry.jLost[i] then entry.jLost[i] = not live end
+        end
+    end
+
     return {
         uid = entry.uid, rev = entry.rev or 0, n = n,
         present = present, changed = changed, poses = poses,
+        -- [2.5.0/JOINTS] nil on a /4 file, so every downstream `if e.jn` is a
+        -- single nil test and the /4 path is byte-identical.
+        jn = (jn > 0) and jn or nil,
+        jPresent = jPresent, jChanged = jChanged, jPoses = jPoses,
         -- Pre-rendered, UNELIDED form: presence bitmap only, every present
         -- slot spelled out. This is what the IR ring buffer stores and what a
         -- session writes when ELIDE_UNCHANGED is off.
         full = tostring(entry.uid) .. "~" .. tostring(entry.rev or 0) .. "~"
              .. (anyAbsent and packBits(present, n) or "") .. "~:"
-             .. table.concat(flat, "|", 1, nf),
+             .. table.concat(flat, "|", 1, nf)
+             .. ((jn > 0)
+                 and ("^" .. (jAnyAbsent and packBits(jPresent, jn) or "") .. "~:"
+                      .. table.concat(jFlat, "|", 1, jnf))
+                 or ""),
     }
 end
 
 function Tracker:snapshot(cfg, encode, debugLog)
+    -- [2.5.0/JOINTS] Read once per tick, from the SAME cfg the frame is built
+    -- under, so a mid-recording toggle cannot make one entity in a frame carry
+    -- joints and another not. `identityPose` is re-encoded here rather than
+    -- cached at module scope because POS_PRECISION / ROT_PRECISION are live
+    -- settings and a cached string would silently stop matching after a
+    -- precision change — which would make the `#H` "joints are all identity"
+    -- alarm read 100% moved and say nothing.
+    self.captureJoints = (cfg.CAPTURE_JOINTS == true)
+    self.identityPose  = encode(CFrame.new())
     local entries = {}
     local cameraPos
     local cam = workspace.CurrentCamera
@@ -7396,23 +7748,52 @@ local function _capturePolicy(cfg)
             .. "slot table",
         gapPolicy = "leaving scope closes every presence span and forces a full "
             .. "row on return, so nothing interpolates across the gap",
-        jointPoses = false,
-        jointPosesNote = "ROCORDER/4 carries no per-joint pose. Joints are in "
-            .. "the sidecar (#J) for the bind graph only. See CAPTURE_LAYER.md "
-            .. "section 6 for the price and the reserved /5 record.",
+        -- [2.5.0/JOINTS] Declared true/false, NEVER omitted: a reader that
+        -- finds the key absent cannot tell "old file" from "no joints in this
+        -- one". That was the reason when this was hardcoded false and it is
+        -- still the reason now that it can be either.
+        jointPoses  = cfg.CAPTURE_JOINTS == true,
+        jointSource = (cfg.CAPTURE_JOINTS == true) and "Motor6D.Transform" or nil,
+        jointIndexRule = (cfg.CAPTURE_JOINTS == true)
+            and ("a joint column is keyed on its INDEX in this (uid, rev)'s #J "
+              .. "`j` array. That index is stable and append-only for the life "
+              .. "of the revision: a re-collected joint graph refines an "
+              .. "existing entry in place and appends new ones, and a joint "
+              .. "that disappears keeps its index and is reported ABSENT. A "
+              .. "joint is present only when BOTH its endpoint slots are "
+              .. "present in the same frame, so the presence bitmap, the "
+              .. "radius rule, the hysteresis and the gap policy carry over "
+              .. "with no second mechanism")
+            or nil,
+        jointPosesNote = (cfg.CAPTURE_JOINTS == true)
+            and ("per-joint Motor6D.Transform is written every tick, in the "
+              .. "`^` section of each entity token. This makes the file "
+              .. "ROCORDER/5 and a /4 reader MUST refuse it.")
+            or ("ROCORDER/4 carries no per-joint pose. Joints are in the "
+              .. "sidecar (#J) for the bind graph only. Set CAPTURE_JOINTS to "
+              .. "write them; see CAPTURE_LAYER.md section 6 for the price."),
         basis = "defaults sized from evidence/replay/survey/results (4 live "
             .. "games, survey v1.2.0); see evidence/replay/CAPTURE_LAYER.md",
     }
 end
 
 function Session:writeHeader(roster, scanStats)
+    -- [2.5.0/JOINTS] THE VERSION IS A PROPERTY OF THE FILE. With joints off
+    -- this is byte-for-byte the /4 every existing consumer reads and it still
+    -- says ROCORDER/4. With joints on the frame grammar carries a section a /4
+    -- reader cannot parse, so it says ROCORDER/5 AND declares `joints/1` in
+    -- requiredFeatures — two independent refusals, because the whole reason
+    -- this is a bump and not an "additive" annotation is that a frame's joint
+    -- poses are constitutive the moment anything consumes them.
+    local jointsOn = self.cfg.CAPTURE_JOINTS == true
     local header = {
-        format       = REC_FORMAT,
-        formatMajor  = 4,
+        format       = _recFormat(self.cfg),
+        formatMajor  = jointsOn and 5 or 4,
         -- A reader that meets an unknown string here MUST REFUSE the file
         -- rather than render something subtly wrong (REPLAY_FORMAT A3/§2.3).
         requiredFeatures = { "frame/4", "slots/1", "presence/1",
-                             self.cfg.ELIDE_UNCHANGED ~= false and "unchanged/1" or nil },
+                             self.cfg.ELIDE_UNCHANGED ~= false and "unchanged/1" or nil,
+                             jointsOn and "joints/1" or nil },
         recorder     = ROCORDER_VERSION,
         placeId      = self.placeId,
         placeName    = self.placeName,
@@ -7452,6 +7833,12 @@ function Session:writeHeader(roster, scanStats)
         streaming     = _streamingReport(scanStats),
         columns       = { "px","py","pz","qx","qy","qz","qw" },
         cameraColumns = { "px","py","pz","qx","qy","qz","qw","fov" },
+        -- [2.5.0/JOINTS] Present ONLY on a /5 file. A reader that finds this
+        -- key absent is reading a file with no joint section; a reader that
+        -- finds it present but does not understand `joints/1` has already been
+        -- told to refuse by requiredFeatures.
+        jointColumns  = jointsOn and { "px","py","pz","qx","qy","qz","qw" } or nil,
+        jointSource   = jointsOn and "Motor6D.Transform" or nil,
         roster        = roster,
     }
     local s = HttpService:JSONEncode(header) .. "\n"
@@ -7569,9 +7956,30 @@ function Session:writeHealth(t)
         admittedFarthestStuds = tr.rankStats
                                 and tr.rankStats.admittedFarthestStuds or nil,
     } or nil
+    -- [2.5.0/JOINTS]  THE ALARM FOR THE FAILURE THIS FEATURE CAN HAVE.
+    --
+    -- `Motor6D.Transform` is written by the Animator. Nothing in this project
+    -- has ever run in a live client, so whether it reads back as the animated
+    -- pose or as identity on the recording client is UNVERIFIED. If it reads
+    -- identity, joint capture writes 15 columns of nothing per rig per frame
+    -- and every other number in the file looks healthy — the exact shape of
+    -- failure this codebase keeps producing.
+    --
+    -- So the count of joint columns written and the count that were NOT the
+    -- identity pose both go into the recording, per health tick. On the first
+    -- live /5 recording, `jointCols > 0 and jointMoved == 0` is the feature
+    -- being broken, stated by the artifact, with no inference required. It is
+    -- deliberately two counters and not a ratio: a ratio of 0/0 is a judgement
+    -- and these are observations.
+    local jointHealth = tr and (tr.jointCols or 0) > 0 and {
+        cols  = tr.jointCols,
+        moved = tr.jointMoved or 0,
+        source = "Motor6D.Transform",
+    } or nil
     self:writeRecord("H", {
         t         = t,
         discovery = disc,
+        joints    = jointHealth,
         frames    = self.tickCount,
         slots     = self.slotCount,
         pad       = self.padSlots,
@@ -7635,11 +8043,41 @@ function Session:writeFrame(t, snapshot, slots)
                     anyAbsent = true
                 end
             end
+            -- [2.5.0/JOINTS] The joint section, built by the same rules on the
+            -- joint index space. It is APPENDED to the entity token behind a
+            -- "^" rather than written as a separate `#K` line, deliberately:
+            -- a second per-frame line would have its own time key and its own
+            -- keyframe state, i.e. two places that have to agree about one
+            -- entity in one frame — and every identity defect this format has
+            -- had (D-A, D-B) was two places disagreeing. "^" appears in
+            -- neither base64url nor the separator set (; : | ~ * , !).
+            local jsec = ""
+            if e.jn then
+                local jn2 = e.jn
+                local jp, jc, jposes = e.jPresent, e.jChanged, e.jPoses
+                local jsame, jout = {}, {}
+                local jo, jAbsent, jSame = 0, false, false
+                for k = 1, jn2 do
+                    if jp[k] then
+                        if jc[k] then
+                            jo += 1; jout[jo] = jposes[k]
+                        else
+                            jsame[k] = true; jSame = true
+                        end
+                    else
+                        jAbsent = true
+                    end
+                end
+                jsec = "^" .. (jAbsent and packBits(jp, jn2) or "") .. "~"
+                    .. (jSame and packBits(jsame, jn2) or "") .. ":"
+                    .. table.concat(jout, "|", 1, jo)
+            end
             nl += 1
             line[nl] = tostring(e.uid) .. "~" .. tostring(e.rev) .. "~"
                     .. (anyAbsent and packBits(present, ns) or "") .. "~"
                     .. (anySame and packBits(same, ns) or "") .. ":"
                     .. table.concat(out, "|", 1, no)
+                    .. jsec
         end
     end
     self.buffer[#self.buffer + 1] = table.concat(line, ";")
@@ -7696,7 +8134,7 @@ function Session:buildMeta(complete)
         format      = META_FORMAT,
         recFile     = self.filename,
         recorder    = ROCORDER_VERSION,
-        recFormat   = REC_FORMAT,
+        recFormat   = _recFormat(self.cfg),
         placeId     = self.placeId,
         placeName   = self.placeName,
         jobId       = game.JobId,
@@ -7955,14 +8393,15 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     local metaName  = base .. ".meta.json"
     local duration  = newestT - t0
     local header = {
-        format        = REC_FORMAT,
+        format        = _recFormat(cfg),
         formatMajor   = 4,
         -- An IR clip is written WITHOUT the `unchanged` elision: the ring
         -- buffer holds pre-rendered, self-contained entity rows, so a clip can
         -- never reference a pose that fell out of the window before it was
         -- saved. That costs the clip 16.797% of its part-columns (MEASURED on
         -- Rivals) and buys the guarantee that any window is decodable alone.
-        requiredFeatures = { "frame/4", "slots/1", "presence/1" },
+        requiredFeatures = { "frame/4", "slots/1", "presence/1",
+                             cfg.CAPTURE_JOINTS == true and "joints/1" or nil },
         recorder      = ROCORDER_VERSION,
         placeId       = game.PlaceId,
         placeName     = placeName,
@@ -7989,6 +8428,12 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
         streaming     = _streamingReport(nil),
         columns       = { "px","py","pz","qx","qy","qz","qw" },
         cameraColumns = { "px","py","pz","qx","qy","qz","qw","fov" },
+        -- [2.5.0/JOINTS] Present ONLY on a /5 file. A reader that finds this
+        -- key absent is reading a file with no joint section; a reader that
+        -- finds it present but does not understand `joints/1` has already been
+        -- told to refuse by requiredFeatures.
+        jointColumns  = (cfg.CAPTURE_JOINTS == true) and { "px","py","pz","qx","qy","qz","qw" } or nil,
+        jointSource   = (cfg.CAPTURE_JOINTS == true) and "Motor6D.Transform" or nil,
         roster        = roster,
     }
 
@@ -8097,7 +8542,7 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     rc("M", {
         format      = META_FORMAT,
         recFile     = recName,
-        recFormat   = REC_FORMAT,
+        recFormat   = _recFormat(cfg),
         recorder    = ROCORDER_VERSION,
         source      = "instant-replay",
         frameCount  = #kept,
@@ -8122,7 +8567,7 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     for _, f in ipairs(kept) do nSlots = nSlots + (f.slots or 1) end
     local meta = {
         format      = META_FORMAT,
-        recFormat   = REC_FORMAT,
+        recFormat   = _recFormat(cfg),
         complete    = true,
         completeBasis = "an IR clip is written in one writefile call; there is "
                      .. "no window in which it can be half-written",
