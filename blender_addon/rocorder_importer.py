@@ -1,14 +1,165 @@
 bl_info = {
     "name": "ROCORDER Replay Importer",
     "author": "ROCORDER",
-    "version": (1, 31, 1),
+    "version": (2, 1, 5),
     "blender": (3, 0, 0),
     "location": "File > Import > Roblox Replay (.rec)",
     "description": "Import ROCORDER .rec replays as skinned, animated armatures",
-    "warning": "Alpha — file formats and options may still change",
+    "warning": "Alpha — reads ROCORDER/3 only; convert a /4 recording first",
     "category": "Import-Export",
 }
-ROCORDER_VERSION = "1.31.1-alpha"
+ROCORDER_VERSION = "2.1.5-alpha"
+
+# ============================================================================
+# IMPLEMENTED-IN index  —  MACHINE-CHECKED. Do not edit this block by hand
+# without re-running the gate that reads it:
+#
+#     python "<RO3D>/evidence/replay/tools/verify_marker_index.py"
+#
+# WHY THIS BLOCK EXISTS HERE AND NOT ONLY IN rocorder.lua. This header has
+# shipped a false claim TWICE. Once it said `collapse_revisions=False` for a
+# day after the signature had gone back to `True` — and it said it inside a
+# correction to an earlier instance of the same mistake. The prose below is
+# careful and well-intentioned and that is exactly the problem: nothing but a
+# reader was ever checking it. Everything in the four machine-readable line
+# kinds below is checked against THIS FILE, with comments and docstrings
+# stripped, every time the gate runs:
+#
+#   [ver/NAME]   must appear again below the header, on real code
+#   symbols:     every identifier must resolve in comment-stripped code,
+#                as a WHOLE IDENTIFIER — a substring of a longer name is
+#                explicitly not a match
+#   defaults:    every switch default must equal the one in `def import_replay`,
+#                and every boolean parameter of that signature must be listed
+#   any *.py / *.md path named in this header must exist on disk
+#
+#   [2.1.0/COLLAPSE]  one armature and one object per PLAYER, not per REVISION.
+#     symbols: _merge_lives_for_uid, ensure_group, collapse_revisions
+#   [2.1.0/BATCH]     f-curves filled with keyframe_points.add + foreach_set.
+#     symbols: _write_bone_samples, _bulk_fill_fcurve, batch_keyframes
+#   [2.1.0/WINDOW]    lives that cannot intersect the frames are not built.
+#     symbols: _expand_lives, window_lives
+#   [2.1.1/KEYCLAMP]  declared presence intersected with the frames keyed.
+#     symbols: _keyed_frame_intervals, _intersect_frame_intervals,
+#              _keyframe_visibility, clamp_visibility
+#   [2.1.2/PADSPLIT]  the keyed-run pad is its own constant, and it is 0.
+#     symbols: KEY_RUN_PAD, KEY_GAP_FRAMES
+#   [2.1.3/POSERESOLVE]  an unposed ancestor is resolved to what Blender will
+#                     actually evaluate, so a world basis is used only for a
+#                     genuinely parentless bone.
+#     symbols: _resolve_parent_pose
+#   [2.1.4/MESHFALLBACK]  a MeshPart that became a box is COUNTED, given a
+#                     reason, stamped onto the object, stamped onto the scene,
+#                     and put in the headline. `boxes=` could never say this:
+#                     a Block part is correctly a box.
+#     symbols: MeshFallbackTally, fail_reason, rocorder_mesh_fallback,
+#              mesh_tally, headline
+#   [2.1.5/GZIPASSET]  an asset saved as a GZIP STREAM under a .png/.mesh
+#                     name is decompressed before anything reads it.
+#                     Blender does not raise on one - images.load returns
+#                     a 0x0 image and the material silently goes flat -
+#                     so it is caught at the file, counted, and printed.
+#     symbols: _ungzip, gzip_unwrapped, gzip_bad
+#
+#   defaults: import_replay(apply_classic_clothing=True, clothing_reproject=False,
+#             debug_cages=False, collapse_revisions=True, batch_keyframes=True,
+#             window_lives=True, clamp_visibility=True)
+#
+# ============================================================================
+# 2.1.0-alpha — WHAT CHANGED, and where the code is.
+# ----------------------------------------------------------------------------
+# Three changes, each with a marker that appears in REAL CODE below, not only
+# here. (This file's own project has been burned twice by headers describing
+# features that were never written; grep each marker before believing this
+# block.)
+#
+#   [2.1.0/COLLAPSE]  one armature and one object per PLAYER, not per REVISION.
+#                     `_merge_lives_for_uid` + `ensure_group`.
+#   [2.1.0/BATCH]     f-curves are filled with keyframe_points.add + foreach_set
+#                     instead of per-frame keyframe_insert.
+#                     `_write_bone_samples` / `_bulk_fill_fcurve`.
+#                     MEASURED: O(N^1.92) per channel becomes O(N^0.95); 76.6x on
+#                     3,200 frames. Ladder in the [2.1.0/BATCH] block below.
+#   [2.1.0/WINDOW]    lives whose [fromT,toT) does not intersect the frames in
+#                     the file are not built at all.
+#
+# WHERE THE BEFORE/AFTER LIVES: RO3D Bundle/evidence/replay/blender/results/r8/,
+# one JSON per run, `switches` field records which path produced it. Read it with
+# evidence/replay/blender/ladder_table.py. Written 2026-08-16; before that date
+# this block claimed measurements that had not been taken.
+#
+#   [2.1.1/KEYCLAMP]  an object is hidden on frames its bone has no samples for
+#                     — its DECLARED presence span is intersected with the
+#                     frames actually keyed. `_keyed_frame_intervals` /
+#                     `_intersect_frame_intervals` / `_keyframe_visibility`.
+#
+#   [2.1.2/PADSPLIT]  the clamp above padded each keyed run outward by
+#                     KEY_GAP_FRAMES before intersecting, which put the entity
+#                     one frame INSIDE every presence gap. The pad is now its
+#                     own constant, `KEY_RUN_PAD = 0`. Measured on the one gap
+#                     in the corpus that moves: 22 object-frames visible inside
+#                     it become 0, with the hide-key count unchanged. Grep
+#                     `KEY_RUN_PAD`.
+#
+#   [2.1.3/POSERESOLVE]  the pose loop composed a bone against its parent only
+#                     `if parent in pose`, and `pose` holds only parts with a
+#                     COLUMN in that frame. The `else` arm writes a WORLD-space
+#                     matrix into a LOCAL basis slot, which is correct only for
+#                     a bone that has NO parent — and Blender then composed it
+#                     with the parent's own posed matrix, applying the body's
+#                     world position twice. `_resolve_parent_pose` now computes
+#                     what Blender will actually evaluate for an unposed
+#                     ancestor, and the world basis is used ONLY for a bone
+#                     that is genuinely parentless. MEASURED on uid 6038912592
+#                     of the matchmaking session, frames 1441/2017: the two
+#                     displaced parts were 8235.05 and 8358.01 studs from their
+#                     own body while the body's world offset was 8235.66 and
+#                     8358.63 — the same number, which is what identified the
+#                     double-apply. Grep `_resolve_parent_pose` and
+#                     `POSERESOLVE`; the counter is printed per armature in the
+#                     DIAGNOSTICS block, including an unresolved count that is
+#                     loud when it is not zero.
+#                     THIS IS WHAT `collapse_revisions=True` WAS INCIDENTALLY
+#                     HIDING. Under collapse those parts split to bone
+#                     parent=None, which is the one case the old `else` arm was
+#                     right for; collapse never fixed the pose bug, it stopped
+#                     triggering it. Proven by config F of
+#                     evidence/replay/blender/collapse_isolate.py (collapse
+#                     OFF, `_R15_HIER` emptied so no parent is synthesized) —
+#                     1.05/0.89 studs, identical to collapse ON.
+#
+# They are switches on import_replay(collapse_revisions=, batch_keyframes=,
+# window_lives=, clamp_visibility=). CORRECTED 2026-08-17 — this block claimed
+# `collapse_revisions=False` for a day after the signature had gone back to
+# True, which is the failure mode this whole header block exists to prevent,
+# committed inside the correction to an earlier instance of it. RE-DERIVED FROM
+# THE SIGNATURE TODAY (`def import_replay`, and it is the authority, not this
+# comment):
+#   collapse_revisions=True    batch_keyframes=True
+#   window_lives=True          clamp_visibility=True
+# Passing False for all four restores the 2.0.1 behaviour exactly — that is how
+# the before/after ladder was measured with one binary, so the comparison
+# cannot be a build difference.
+#
+# NOT changed, and still true: this importer reads ROCORDER/3 only; asset
+# fetching still needs the recorder's extracted assets (see the 401 note in
+# AssetFetcher._download).
+# ============================================================================
+
+# THIS IMPORTER READS ROCORDER/3 ONLY.
+#
+# Recorder 2.0.0-alpha writes ROCORDER/4, in which every frame column carries a
+# (uid, revision, slot) identity, presence is an explicit bitmap, duplicate
+# padding frames are gone and the part tables are declared in the stream. The
+# refusal below is deliberate and is the whole point of the format bump: a /3
+# reader must FAIL on a /4 file, never misparse it.
+#
+# Until this add-on gains a native /4 reader, convert first:
+#     python "<RO3D>/evidence/replay/recorder_v2/v4_to_v3.py" <session_dir>
+# and import the "<session>__as_v3" directory it writes. That conversion is
+# byte-exact against the original /3 payloads (measured: 207/207 frames on the
+# brookhaven session, 20,062/20,062 on rivals via recorder_v2/harness.py).
+READS_REC_FORMAT = "ROCORDER/3"
 
 # ============================================================================
 # Skinning math (why bone visuals can be anything without breaking animation)
@@ -22,7 +173,9 @@ ROCORDER_VERSION = "1.31.1-alpha"
 # with whatever roll) and accuracy is unaffected.
 # ============================================================================
 
+import array
 import base64
+import gzip
 import json
 import math
 import os
@@ -82,6 +235,27 @@ R6_STANDARD_JOINTS = {
         [-1.0, -1.0, 0,  0, 0, -1,  0, 1, 0,  1, 0, 0],
         [-0.5,  1.0, 0,  0, 0, -1,  0, 1, 0,  1, 0, 0],
     ),
+}
+
+
+# Standard bone hierarchies, used to synthesize a skeleton when the recorder
+# captured no Motor6D joints (some preview rigs — Catalog Avatar Creator, etc. —
+# report rigType=R15 yet expose no Motor6D, so joints=0). Only MISSING links are
+# filled; real captured joints always win. child -> parent.
+_R15_HIER = {
+    "LowerTorso": "HumanoidRootPart",
+    "UpperTorso": "LowerTorso",
+    "Head": "UpperTorso",
+    "LeftUpperArm": "UpperTorso", "LeftLowerArm": "LeftUpperArm", "LeftHand": "LeftLowerArm",
+    "RightUpperArm": "UpperTorso", "RightLowerArm": "RightUpperArm", "RightHand": "RightLowerArm",
+    "LeftUpperLeg": "LowerTorso", "LeftLowerLeg": "LeftUpperLeg", "LeftFoot": "LeftLowerLeg",
+    "RightUpperLeg": "LowerTorso", "RightLowerLeg": "RightUpperLeg", "RightFoot": "RightLowerLeg",
+}
+_R6_HIER = {
+    "Torso": "HumanoidRootPart",
+    "Head": "Torso",
+    "Left Arm": "Torso", "Right Arm": "Torso",
+    "Left Leg": "Torso", "Right Leg": "Torso",
 }
 
 
@@ -275,7 +449,17 @@ class AssetFetcher:
         self._auth_body_logged = False
         self.stats = {"downloads": 0, "cache_hits": 0, "fails": 0,
                       "auth_fails": 0, "local_hits": 0,
-                      "geom_hits": 0, "rgba_hits": 0}
+                      "geom_hits": 0, "rgba_hits": 0,
+                      # [2.1.5/GZIPASSET] assets that were on disk as a
+                      # gzip stream and had to be decompressed first, and
+                      # those whose gzip would not decompress.
+                      "gzip_unwrapped": 0, "gzip_bad": 0}
+        # [2.1.4/MESHFALLBACK] asset id -> WHY this asset could not be turned
+        # into geometry. Written at every `return None` in the fetch path so a
+        # caller that gets None can say more than "it didn't work". Without
+        # this, a MeshPart that became a cube was indistinguishable from a
+        # Block part that was always a cube.
+        self.fail_reason = {}
         try:
             os.makedirs(cache_dir, exist_ok=True)
         except OSError as e:
@@ -360,6 +544,44 @@ class AssetFetcher:
         return None, 0
 
     # ---- raw download (with on-disk cache) -------------------------------
+    def _ungzip(self, path, ext):
+        """[2.1.5/GZIPASSET] A gzip stream saved under a .png/.mesh name is
+        not a corrupt asset and not a 401 - it is the real bytes with the
+        Content-Encoding left on. MEASURED on rivGAP300: 9 of its texture
+        assets are gzip and all 9 gunzip to a valid PNG. Blender does not
+        raise on those - bpy.data.images.load returns a 0x0 image and the
+        material quietly becomes flat colour - so this has to be caught at
+        the file, before anything tries to read it. Returns a path to
+        USABLE bytes: the original when it is not gzip, a decompressed copy
+        in the cache when it is."""
+        try:
+            with open(path, "rb") as fh:
+                if fh.read(2) != b"\x1f\x8b":
+                    return path
+        except OSError:
+            return path
+        out = os.path.join(self.cache_dir,
+                           os.path.basename(path) + ".ungz" + (ext or ""))
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return out
+        try:
+            with open(path, "rb") as fh:
+                data = gzip.decompress(fh.read())
+            with open(out, "wb") as fh:
+                fh.write(data)
+        except Exception as e:
+            # LOUD: this is the shape of a saved error page too, and the
+            # caller must not read a half-written file.
+            self.stats["gzip_bad"] += 1
+            self.log("    asset {} is gzip and would NOT decompress: {}"
+                     .format(os.path.basename(path), e))
+            return path
+        self.stats["gzip_unwrapped"] += 1
+        self.log("    asset {} was gzip on disk ({} -> {} bytes),"
+                 " decompressed".format(os.path.basename(path),
+                                        os.path.getsize(path), len(data)))
+        return out
+
     def _download(self, asset_id, ext):
         """Return the local cached file path for an asset id, downloading if
         needed. Tries the v1 endpoint, then the authenticated v2 CDN-location
@@ -368,12 +590,12 @@ class AssetFetcher:
         local = self._find_local(asset_id)
         if local:
             self.stats["local_hits"] += 1
-            return local
+            return self._ungzip(local, ext)      # [2.1.5/GZIPASSET]
 
         cache_path = os.path.join(self.cache_dir, "{}{}".format(asset_id, ext))
         if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
             self.stats["cache_hits"] += 1
-            return cache_path
+            return self._ungzip(cache_path, ext)  # [2.1.5/GZIPASSET]
 
         # 1) v1 direct
         data, status = self._http_get(
@@ -387,11 +609,16 @@ class AssetFetcher:
                 self.log("    asset {} -> {} Unauthorized (needs a "
                          ".ROBLOSECURITY cookie)".format(asset_id, status))
                 self.stats["fails"] += 1
+                self.fail_reason[asset_id] = "auth_401"      # [2.1.4/MESHFALLBACK]
                 return None
 
         if data is None:
             self.log("    asset {} download failed (status {})".format(asset_id, status))
             self.stats["fails"] += 1
+            self.fail_reason[asset_id] = (                   # [2.1.4/MESHFALLBACK]
+                "http_404" if status == 404 else
+                "network" if status == 0 else
+                "http_{}".format(status))
             return None
 
         # old "decal" assets return an XML wrapper pointing at the real image id
@@ -408,7 +635,7 @@ class AssetFetcher:
             self.log("    could not cache asset {}: {}".format(asset_id, e))
             return None
         self.stats["downloads"] += 1
-        return cache_path
+        return self._ungzip(cache_path, ext)      # [2.1.5/GZIPASSET]
 
     def _fetch_via_v2(self, asset_id):
         """Authenticated metadata call -> signed CDN location -> bytes."""
@@ -463,11 +690,34 @@ class AssetFetcher:
             return None
         fu = d.get("faceUVs")
         if fu is not None:
-            return {"verts": verts, "faces": faces, "face_uvs": fu,
-                    "version": "geom2"}
+            out = {"verts": verts, "faces": faces, "face_uvs": fu,
+                   "version": "geom2"}
+            # engine-deformed garments carry per-vertex skin labels
+            if d.get("vparts") and d.get("partNames"):
+                out["vparts"] = d["vparts"]
+                out["partNames"] = d["partNames"]
+            return out
         uf = d.get("uvs") or []
         uvs = [(uf[i], uf[i + 1]) for i in range(0, len(uf) - 1, 2)]
         return {"verts": verts, "uvs": uvs, "faces": faces, "version": "geom"}
+
+    def get_mesh_by_name(self, fname):
+        """Load a locally extracted geom by EXACT file name — used for
+        engine-deformed garment meshes whose synthetic names (like
+        'deformed_<uid>_<part>') contain digits that must never be parsed as
+        asset ids."""
+        key = "name:" + fname
+        if key in self._mesh_cache:
+            c = self._mesh_cache[key]
+            return c or None
+        path = self._local_path(fname, ".geom.json")
+        mesh = self._parse_geom_json(path) if path else None
+        if mesh:
+            self.log("    mesh {} <- local .geom.json (engine-deformed) "
+                     "verts={} faces={}".format(
+                         fname, len(mesh["verts"]), len(mesh["faces"])))
+        self._mesh_cache[key] = mesh or False
+        return mesh
 
     def get_mesh(self, ref):
         aid = _asset_id(ref)
@@ -501,6 +751,7 @@ class AssetFetcher:
             self.log("    mesh {} unavailable (no local file + network "
                      "refused) -> box".format(aid))
             self._mesh_cache[aid] = False
+            self.fail_reason.setdefault(aid, "unavailable")  # [2.1.4/MESHFALLBACK]
             return None
         try:
             with open(path, "rb") as fh:
@@ -508,6 +759,7 @@ class AssetFetcher:
         except OSError as e:
             self.log("    mesh {} read error: {} -> box".format(aid, e))
             self._mesh_cache[aid] = False
+            self.fail_reason[aid] = "read_error"             # [2.1.4/MESHFALLBACK]
             return None
         # A saved 401/403 error page is NOT a mesh. Detect and report it instead
         # of silently falling back to a box (this was the "girly limbs / held
@@ -518,6 +770,10 @@ class AssetFetcher:
                      "401/403 error page): '{}' -> box. Re-record with the "
                      "1.6.2+ recorder.".format(aid, head))
             self._mesh_cache[aid] = False
+            # [2.1.4/MESHFALLBACK] the RECORDER's own fetch was refused and it
+            # saved the error body. Same root cause as auth_401, a different
+            # moment: record time rather than import time.
+            self.fail_reason[aid] = "saved_error_page"
             return None
         try:
             mesh = parse_roblox_mesh(data, self.log)
@@ -527,6 +783,8 @@ class AssetFetcher:
         if mesh:
             self.log("    mesh {} -> v{} verts={} faces={}".format(
                 aid, mesh.get("version", "?"), len(mesh["verts"]), len(mesh["faces"])))
+        else:
+            self.fail_reason[aid] = "parse_failed"           # [2.1.4/MESHFALLBACK]
         self._mesh_cache[aid] = mesh or False
         return mesh
 
@@ -1174,6 +1432,145 @@ def _image_material(name, image_path, color, transparency, log):
     return mat
 
 
+def _surface_appearance_material(name, maps, alpha_mode, color, transparency, log):
+    """Principled-BSDF material for a MeshPart whose look comes from a
+    SurfaceAppearance (modern layered clothing / accessories). Wires the PBR
+    maps Roblox stores:
+
+      - ColorMap  -> Base Color. AlphaMode 'Transparency' makes the color map's
+        alpha REAL see-through (BSDF Alpha, hashed blend) — this is what lashes,
+        eyebrows and cut-out garment edges need, so the transparent texels show
+        what's behind instead of a solid colored card. Any other AlphaMode
+        ('Overlay'/None) blends the texture OVER the part colour by its alpha
+        (transparent -> part colour), matching Roblox overlay compositing.
+      - NormalMap    -> Normal (via a Normal Map node)
+      - MetalnessMap -> Metallic
+      - RoughnessMap -> Roughness
+
+    Non-color maps are tagged Non-Color so Blender doesn't gamma them. Falls
+    back to a flat colour material when there's no usable colour map."""
+    cmap = maps.get("color")
+    if not cmap:
+        return _color_material(color, transparency)
+
+    r = max(0.0, min(1.0, float(color[0])))
+    g = max(0.0, min(1.0, float(color[1])))
+    b = max(0.0, min(1.0, float(color[2])))
+    color_tag = "{:02x}{:02x}{:02x}".format(
+        int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5))
+    transparent = (alpha_mode == "Transparency")
+    key = "ROCORDER_SA_" + os.path.basename(cmap) + "_" + color_tag
+    key += "_a" if transparent else "_o"
+    for m in ("normal", "metalness", "roughness"):
+        if maps.get(m):
+            key += "_" + m[0]
+    if transparency > 0.0:
+        key += "_t{:02d}".format(int(transparency * 100 + 0.5))
+    mat = bpy.data.materials.get(key)
+    if mat is not None:
+        return mat
+
+    def _load(path, non_color):
+        try:
+            im = bpy.data.images.load(path, check_existing=True)
+        except Exception as e:
+            if log:
+                log("    SA image load failed {}: {}".format(path, e))
+            return None
+        if non_color:
+            try:
+                im.colorspace_settings.name = "Non-Color"
+            except Exception:
+                pass
+        return im
+
+    cimg = _load(cmap, False)
+    if cimg is None:
+        return _color_material(color, transparency)
+
+    mat = bpy.data.materials.new(key)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    ctex = nt.nodes.new("ShaderNodeTexImage")
+    ctex.image = cimg
+    ctex.location = (-700, 300)
+    alpha_linked = False
+
+    if bsdf is not None:
+        if transparent and cimg.channels == 4:
+            # Real see-through: colour straight through, alpha drives BSDF Alpha.
+            nt.links.new(ctex.outputs["Color"], bsdf.inputs["Base Color"])
+            alpha_in = bsdf.inputs.get("Alpha")
+            if alpha_in is not None:
+                nt.links.new(ctex.outputs["Alpha"], alpha_in)
+                alpha_linked = True
+            for attr in ("blend_method", "shadow_method"):
+                try:
+                    setattr(mat, attr, "HASHED")
+                except (AttributeError, TypeError):
+                    pass
+        elif cimg.channels == 4:
+            # Overlay: blend texture over the part colour by its alpha.
+            mix = nt.nodes.new("ShaderNodeMixRGB")
+            mix.blend_type = "MIX"
+            mix.location = (-350, 300)
+            mix.inputs["Color1"].default_value = (r, g, b, 1.0)
+            nt.links.new(ctex.outputs["Color"], mix.inputs["Color2"])
+            nt.links.new(ctex.outputs["Alpha"], mix.inputs["Fac"])
+            nt.links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            nt.links.new(ctex.outputs["Color"], bsdf.inputs["Base Color"])
+
+        npath = maps.get("normal")
+        if npath:
+            nimg = _load(npath, True)
+            if nimg is not None:
+                ntex = nt.nodes.new("ShaderNodeTexImage")
+                ntex.image = nimg
+                ntex.location = (-700, -140)
+                nmap = nt.nodes.new("ShaderNodeNormalMap")
+                nmap.location = (-350, -140)
+                nt.links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+                nin = bsdf.inputs.get("Normal")
+                if nin is not None:
+                    nt.links.new(nmap.outputs["Normal"], nin)
+
+        mpath = maps.get("metalness")
+        if mpath:
+            mimg = _load(mpath, True)
+            if mimg is not None:
+                mtex = nt.nodes.new("ShaderNodeTexImage")
+                mtex.image = mimg
+                mtex.location = (-700, 60)
+                min_ = bsdf.inputs.get("Metallic")
+                if min_ is not None:
+                    nt.links.new(mtex.outputs["Color"], min_)
+
+        rpath = maps.get("roughness")
+        if rpath:
+            rimg = _load(rpath, True)
+            if rimg is not None:
+                rtex = nt.nodes.new("ShaderNodeTexImage")
+                rtex.image = rimg
+                rtex.location = (-700, -320)
+                rin = bsdf.inputs.get("Roughness")
+                if rin is not None:
+                    nt.links.new(rtex.outputs["Color"], rin)
+
+        # Part.Transparency compounds only when the colour map isn't already
+        # driving Alpha (a linked socket ignores default_value anyway).
+        if transparency > 0.0 and not alpha_linked:
+            alpha_in = bsdf.inputs.get("Alpha")
+            if alpha_in is not None:
+                alpha_in.default_value = 1.0 - transparency
+            try:
+                mat.blend_method = "HASHED"
+            except (AttributeError, TypeError):
+                pass
+    return mat
+
+
 # Roblox NormalId -> the Blender-local axis a decal faces, after the
 # (x, y, z) -> (x, -z, y) swap:  +X->+X, +Y->+Z, +Z->-Y.
 _DECAL_AXIS = {
@@ -1621,10 +2018,771 @@ def _bake_avatar_composite(clothing, skin_rgb, assets, cache_dir, log):
     return out
 
 
+# ===========================================================================
+# Layered clothing (3D garments) — Roblox's wrap deformer, reconstructed.
+#
+# Roblox fits a garment with the WrapLayer->WrapTarget cage system on the GPU;
+# the fitted mesh isn't readable, so we rebuild the wrap from its inputs. Every
+# step below was validated offline against recorded cage geometry BEFORE being
+# shipped (see the layered-clothing memory for the dead ends).
+#
+# A WrapLayer carries THREE meshes; using the right one is everything:
+#   - MeshId          = the garment render mesh (the clothing)
+#   - ReferenceMeshId = INNER cage: the canonical body the garment was authored
+#                       around — the deformation SOURCE
+#   - CageMeshId      = OUTER cage: the garment's outer envelope — only the wrap
+#                       target for the NEXT stacked layer (WrapLayer.Order)
+# All cages share ONE canonical UV space (verified exact, 99.9% of verts match a
+# body-cage vert at 0.000 UV distance). Extracted meshes are bbox-centred, so the
+# origin CFrames (ImportOrigin/ReferenceOrigin/CageOrigin) are the only record of
+# where the garment sits on its full-body cages: align = ImportOrigin^-1 * X.
+#
+# The wrap: displacement per inner-cage vertex = body cage position at the SAME
+# canonical UV minus inner cage position; each render vertex rides a smooth
+# k-NN inverse-square interpolation of that field. Thickness and looseness
+# survive automatically (a vertex authored 0.1 outside the reference body lands
+# ~0.1 outside the actual body). Soft skin weights fall out of the same
+# interpolation. The deformed OUTER cage becomes the next layer's wrap target.
+# Recordings without the inner cage (pre-1.35) fall back to rigid placement.
+# ===========================================================================
+
+def _np_mat4(M):
+    import numpy as np
+    return np.array([[M[i][j] for j in range(4)] for i in range(4)],
+                    dtype=np.float64)
+
+
+def _geom_local_to_world(verts, center, fit, scale, Mnp):
+    """(n,3) Roblox-local verts -> Blender world, matching _add_mesh_geometry:
+    recentre + per-axis fit to part size, axis swap (x,-z,y)*scale, then M."""
+    import numpy as np
+    P = (verts - center) * fit
+    S = np.empty_like(P)
+    S[:, 0] = P[:, 0] * scale
+    S[:, 1] = -P[:, 2] * scale
+    S[:, 2] = P[:, 1] * scale
+    return S @ Mnp[:3, :3].T + Mnp[:3, 3]
+
+
+def _cage_vertex_data(geom):
+    """From a GEOM dict, return verts(np n,3), faces(np f,3), per-vertex UV
+    (np n,2 — first corner seen wins), have_uv(bool)."""
+    import numpy as np
+    verts = np.asarray(geom["verts"], dtype=np.float64)
+    faces = np.asarray(geom["faces"], dtype=np.int64)
+    n = len(verts)
+    vuv = np.zeros((n, 2), dtype=np.float64)
+    seen = np.zeros(n, dtype=bool)
+    fu = geom.get("face_uvs")
+    if fu:
+        nfu = len(fu)
+        for fi in range(len(faces)):
+            base = fi * 6
+            for k in range(3):
+                vi = int(faces[fi, k])
+                bk = base + k * 2
+                if not seen[vi] and bk + 1 < nfu:
+                    vuv[vi, 0] = fu[bk]
+                    vuv[vi, 1] = fu[bk + 1]
+                    seen[vi] = True
+    else:
+        uvs = geom.get("uvs")
+        if uvs:
+            uu = np.asarray(uvs, dtype=np.float64)
+            m = min(len(uu), n)
+            vuv[:m] = uu[:m]
+            seen[:m] = True
+    return verts, faces, vuv, bool(seen.any())
+
+
+def _vertex_normals(verts, faces):
+    import numpy as np
+    nrm = np.zeros_like(verts)
+    a = verts[faces[:, 0]]; b = verts[faces[:, 1]]; c = verts[faces[:, 2]]
+    fn = np.cross(b - a, c - a)
+    for k in range(3):
+        np.add.at(nrm, faces[:, k], fn)
+    ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+    ln[ln < 1e-9] = 1.0
+    return nrm / ln
+
+
+def _np_cframe(comps):
+    """Roblox CFrame:GetComponents() (12 floats: pos + row-major 3x3) -> 4x4."""
+    import numpy as np
+    c = [float(x) for x in comps]
+    return np.array([[c[3], c[4], c[5], c[0]],
+                     [c[6], c[7], c[8], c[1]],
+                     [c[9], c[10], c[11], c[2]],
+                     [0.0, 0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _closest_bary(p, a, b, c):
+    """Barycentric weights of the closest point on triangle (a,b,c) to p (numpy
+    vec3s). Ericson's Real-Time Collision Detection routine."""
+    ab = b - a; ac = c - a; ap = p - a
+    d1 = ab.dot(ap); d2 = ac.dot(ap)
+    if d1 <= 0 and d2 <= 0: return (1.0, 0.0, 0.0)
+    bp = p - b; d3 = ab.dot(bp); d4 = ac.dot(bp)
+    if d3 >= 0 and d4 <= d3: return (0.0, 1.0, 0.0)
+    cp = p - c; d5 = ab.dot(cp); d6 = ac.dot(cp)
+    if d6 >= 0 and d5 <= d6: return (0.0, 0.0, 1.0)
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
+        v = d1 / (d1 - d3); return (1 - v, v, 0.0)
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
+        w = d2 / (d2 - d6); return (1 - w, 0.0, w)
+    va = d3 * d6 - d5 * d4
+    if va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return (0.0, 1 - w, w)
+    den = 1.0 / (va + vb + vc); v = vb * den; w = vc * den
+    return (1 - v - w, v, w)
+
+
+def _build_target_surface(parts, D, scale, assets, log, debug_out=None):
+    """Wrap target for the FIRST garment layer: every body part's WrapTarget cage
+    vertex placed in Blender world, scaled exactly like its part, keyed by its
+    canonical cage UV and tagged with its bone. Garment reference cages map into
+    this by EXACT shared UV (99.9% exact-match on real recordings; the leftovers
+    are seam duplicates filled harmonically).
+    Returns {"uv","pos","bone","buckets"} or None. If debug_out is a list, the
+    per-part cage geometry (name, verts, faces) is appended for debug import."""
+    import numpy as np
+    uvs, poss, bones_all = [], [], []
+    for p in parts:
+        ref = p.get("wrapTargetCage")
+        name = p["name"]
+        if not ref or D.get(name) is None:
+            continue
+        cg = assets.get_mesh(ref)
+        if not cg:
+            continue
+        verts, faces, vuv, have = _cage_vertex_data(cg)
+        if not have or len(verts) == 0:
+            continue
+        # Scale the cage exactly like its render mesh. Humanoid scaling (height/
+        # width/body-type sliders) makes part.Size differ from the authored mesh
+        # bbox — measured 1.15x in Y on a tall avatar, per part, head exempt. The
+        # engine scales the part's whole local space (mesh AND cages), so the cage
+        # takes the render mesh's per-axis fit factors around the render mesh's
+        # bbox centre (both live in the same authored frame). Placing the cage
+        # native left the wrap target 15% shorter than the actual body — the
+        # "clothing doesn't sit right on a tall avatar" bug.
+        center = np.zeros(3)
+        fit = np.ones(3)
+        rmesh = assets.get_mesh(p.get("meshId")) if p.get("meshId") else None
+        if rmesh:
+            rv = np.asarray(rmesh["verts"], dtype=np.float64)
+            rmn = rv.min(0); rmx = rv.max(0)
+            rext = rmx - rmn
+            rext[rext < 1e-6] = 1.0
+            center = (rmn + rmx) * 0.5
+            fit = np.asarray(p.get("size", [1.0, 1.0, 1.0]),
+                             dtype=np.float64) / rext
+        W = _geom_local_to_world(verts, center, fit, scale, _np_mat4(D[name]))
+        uvs.append(vuv)
+        poss.append(W)
+        bones_all += [name] * len(verts)
+        if debug_out is not None:
+            debug_out.append((name, W, faces))
+    if not uvs:
+        return None
+    UV = np.concatenate(uvs, 0)
+    POS = np.concatenate(poss, 0)
+    buckets = {}
+    for i in range(len(UV)):
+        buckets.setdefault((round(float(UV[i, 0]), 3),
+                            round(float(UV[i, 1]), 3)), i)
+    if log:
+        log("    layered: wrap target = {} body cage verts across {} parts".format(
+            len(UV), len(set(bones_all))))
+    return {"uv": UV, "pos": POS, "bone": bones_all, "buckets": buckets}
+
+
+def _match_uv_bucket(buckets, u, v):
+    """Exact-with-tolerance UV lookup into a rounded-3-decimals bucket dict."""
+    for du in (0.0, -0.001, 0.001):
+        for dv in (0.0, -0.001, 0.001):
+            hit = buckets.get((round(u + du, 3), round(v + dv, 3)))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _fit_garment(part, target, scale, place_mat, assets, log):
+    """Roblox's layered-clothing wrap, reconstructed (validated offline on real
+    recordings before shipping):
+
+      1. The garment's ReferenceMeshId is the INNER cage — the canonical body it
+         was authored around. Align it into the render mesh's frame with
+         ImportOrigin^-1 * ReferenceOrigin (both meshes extract bbox-centred, so
+         the origins are the only record of where the garment sits on the
+         full-body cage).
+      2. Per inner-cage vertex, displacement = (body WrapTarget cage position at
+         the SAME canonical cage UV) - (inner cage position). Exact UV match
+         (99.9% on real data); seam-duplicate leftovers filled from cage
+         neighbours.
+      3. Every render vertex rides a smooth inverse-square-distance interpolation
+         (k=8) of that field. Thickness/looseness survive automatically: a vertex
+         authored 0.1 outside the reference body lands ~0.1 outside the actual
+         body. No projection, no thickness reconstruction.
+      4. Soft skin weights fall out of the same interpolation (per-bone sums of
+         the neighbour weights), so garments bend at the joints they span.
+      5. The garment's OUTER cage (CageMeshId) is deformed by the same field and
+         becomes the wrap target for the NEXT layer (WrapLayer.Order stacking) —
+         so a jacket sits on the sweater, not inside it.
+
+    Returns (fit_dict, next_target) — next_target is None if the outer cage is
+    unavailable. Returns (None, None) when the recording lacks the inner cage
+    (pre-1.35 recordings) -> caller falls back to rigid placement."""
+    import numpy as np
+    render = assets.get_mesh(part.get("meshId"))
+    refg = assets.get_mesh(part.get("referenceMeshId"))
+    io = part.get("importOrigin"); ro = part.get("referenceOrigin")
+    if not render or not refg or not io or not ro or len(io) < 12 or len(ro) < 12:
+        return None, None
+    cverts, cfaces, cuv, have = _cage_vertex_data(refg)
+    if not have or len(cfaces) == 0:
+        return None, None
+
+    # Render mesh -> Blender world (same path as _add_mesh_geometry: bbox-fit to
+    # part size — measured fit factor is exactly 1 for garment Handles, kept for
+    # generality — then axis swap + rest placement).
+    rv = np.asarray(render["verts"], dtype=np.float64)
+    mn = rv.min(0); mx = rv.max(0)
+    center = (mn + mx) * 0.5
+    ext = mx - mn
+    ext[ext < 1e-6] = 1.0
+    fitf = np.asarray(part.get("size", [1.0, 1.0, 1.0]), dtype=np.float64) / ext
+    Mnp = _np_mat4(place_mat)
+    rW = _geom_local_to_world(rv, center, fitf, scale, Mnp)
+
+    # Inner cage aligned into the render frame, then the same world transform.
+    T = np.linalg.inv(_np_cframe(io)) @ _np_cframe(ro)
+    ca = cverts @ T[:3, :3].T + T[:3, 3]
+    caW = _geom_local_to_world(ca, center, fitf, scale, Mnp)
+
+    # Displacement per inner-cage vertex via the exact shared UV.
+    TPOS = target["pos"]; TBONE = target["bone"]; buckets = target["buckets"]
+    n = len(cverts)
+    disp = np.zeros((n, 3))
+    has = np.zeros(n, dtype=bool)
+    vbone = [None] * n
+    for i in range(n):
+        hit = _match_uv_bucket(buckets, float(cuv[i, 0]), float(cuv[i, 1]))
+        if hit is not None:
+            disp[i] = TPOS[hit] - caW[i]
+            has[i] = True
+            vbone[i] = TBONE[hit]
+    matched = int(has.sum())
+    # Harmonic fill (neighbour averaging) for the few unmatched seam verts.
+    adj = {}
+    for f in cfaces:
+        a, b, c = int(f[0]), int(f[1]), int(f[2])
+        adj.setdefault(a, set()).update((b, c))
+        adj.setdefault(b, set()).update((a, c))
+        adj.setdefault(c, set()).update((a, b))
+    # 400 iterations: with a full asset cache only ~3 seam verts need filling,
+    # but if some body parts' cages are missing (partially cleared cache) whole
+    # UV islands are unmatched and the fill must propagate much farther.
+    for _ in range(400):
+        changed = 0
+        for i in range(n):
+            if not has[i]:
+                ns = [j for j in adj.get(i, ()) if has[j]]
+                if ns:
+                    disp[i] = disp[ns].mean(0)
+                    vbone[i] = vbone[ns[0]]
+                    has[i] = True
+                    changed += 1
+        if not changed:
+            break
+    # Anything still unmatched (fully disconnected island): zero displacement,
+    # i.e. that garment region keeps its reference shape rather than exploding.
+    disp[~has] = 0.0
+    if log:
+        log("    layered: {} — {}/{} inner-cage verts exact-UV matched".format(
+            part["name"], matched, n))
+
+    # --- Surface-bind evaluation. The deformed cage (inner cage verts moved to
+    # their exact-UV body targets) reproduces the actual body — verified visually
+    # via the debug-cages import. So each render vertex binds to the closest
+    # point on the ALIGNED reference cage (barycentric on the nearest triangle +
+    # its offset expressed in the triangle's local frame) and is rebuilt on the
+    # deformed cage with the deformed triangle's frame. This preserves the
+    # garment's thickness and carries rotations — sleeves follow the arms.
+    # (A global RBF of raw displacement vectors was tried: smooth, but for the
+    # huge rotational slim->blocky morph it averages opposite sides of the thin
+    # reference arm and smears sleeves outward. Measured: sleeve-vs-arm 20-37 deg
+    # with the RBF vs 15-17 deg here; median stretch 1.97 -> 1.44.)
+    tgtC = caW + disp                     # deformed cage vertices
+    v2t = {}
+    for ti, f in enumerate(cfaces):
+        for vi in f:
+            v2t.setdefault(int(vi), []).append(ti)
+
+    def _tri_frame(a, b, c):
+        e1 = b - a
+        l1 = np.linalg.norm(e1)
+        e1 = e1 / l1 if l1 > 1e-12 else np.array([1.0, 0.0, 0.0])
+        nn = np.cross(b - a, c - a)
+        ln = np.linalg.norm(nn)
+        nn = nn / ln if ln > 1e-12 else np.array([0.0, 0.0, 1.0])
+        return e1, np.cross(nn, e1), nn
+
+    def _eval_field(P):
+        """Bind points P to the reference cage surface and rebuild them on the
+        deformed cage. Returns moved points + per-point soft bone weights (the
+        bound triangle's corner labels, barycentric-weighted)."""
+        moved = np.empty_like(P)
+        wlists = []
+        k = min(6, len(caW))
+        for s in range(0, len(P), 512):
+            blk = P[s:s + 512]
+            dd = ((blk[:, None, :] - caW[None, :, :]) ** 2).sum(2)
+            idx = np.argpartition(dd, k - 1, axis=1)[:, :k]
+            for r_ in range(len(blk)):
+                p = blk[r_]
+                cand = set()
+                for kk in range(k):
+                    cand.update(v2t.get(int(idx[r_, kk]), ()))
+                best = None
+                for ti in cand:
+                    a, b, c = cfaces[ti]
+                    bc = _closest_bary(p, caW[a], caW[b], caW[c])
+                    cp = caW[a] * bc[0] + caW[b] * bc[1] + caW[c] * bc[2]
+                    dq = float(((cp - p) ** 2).sum())
+                    if best is None or dq < best[0]:
+                        best = (dq, ti, bc, cp)
+                if best is None:
+                    moved[s + r_] = p
+                    wlists.append({})
+                    continue
+                _, ti, bc, cp = best
+                a, b, c = cfaces[ti]
+                o = p - cp
+                e1, e2, nn = _tri_frame(caW[a], caW[b], caW[c])
+                lo = (float(o @ e1), float(o @ e2), float(o @ nn))
+                E1, E2, NN = _tri_frame(tgtC[a], tgtC[b], tgtC[c])
+                cpd = tgtC[a] * bc[0] + tgtC[b] * bc[1] + tgtC[c] * bc[2]
+                moved[s + r_] = cpd + E1 * lo[0] + E2 * lo[1] + NN * lo[2]
+                bw = {}
+                for vv, wq in ((a, bc[0]), (b, bc[1]), (c, bc[2])):
+                    L = vbone[int(vv)]
+                    if L and wq > 1e-4:
+                        bw[L] = bw.get(L, 0.0) + float(wq)
+                wlists.append(bw)
+        return moved, wlists
+
+    fitted, vweights = _eval_field(rW)
+
+    # Targeted relax: a small fraction of edges (binding ambiguity where the
+    # reference arm nearly touches the torso) still collapses or overstretches.
+    # Laplacian-relax only those verts + their one-ring — validated to halve the
+    # worst-case stretch without softening the rest of the garment.
+    faces_r = render["faces"]
+    radj = {}
+    for f in faces_r:
+        a, b, c = int(f[0]), int(f[1]), int(f[2])
+        radj.setdefault(a, set()).update((b, c))
+        radj.setdefault(b, set()).update((a, c))
+        radj.setdefault(c, set()).update((a, b))
+    bad = set()
+    for f in faces_r:
+        for x, y in ((int(f[0]), int(f[1])), (int(f[1]), int(f[2])),
+                     (int(f[2]), int(f[0]))):
+            e0 = float(((rW[x] - rW[y]) ** 2).sum()) ** 0.5
+            if e0 > 1e-4:
+                t = (float(((fitted[x] - fitted[y]) ** 2).sum()) ** 0.5) / e0
+                if t < 0.4 or t > 5.0:
+                    bad.add(x)
+                    bad.add(y)
+    zone = set(bad)
+    for b_ in list(bad):
+        zone.update(radj.get(b_, ()))
+    for _ in range(10):
+        for i in zone:
+            ns2 = radj.get(i)
+            if ns2:
+                av = np.mean([fitted[j] for j in ns2], axis=0)
+                fitted[i] = 0.5 * fitted[i] + 0.5 * av
+
+    # Stacking: deform the OUTER cage with the same field -> wrap target for the
+    # next Order. Its UVs cover the whole canonical template, so the next layer
+    # matches into it exactly like into the body.
+    nxt = None
+    outer = assets.get_mesh(part.get("cageMeshId"))
+    co = part.get("cageOrigin")
+    if outer and co and len(co) >= 12:
+        overts, ofaces, ouv, ohave = _cage_vertex_data(outer)
+        if ohave and len(overts):
+            T2 = np.linalg.inv(_np_cframe(io)) @ _np_cframe(co)
+            oa = overts @ T2[:3, :3].T + T2[:3, 3]
+            oW = _geom_local_to_world(oa, center, fitf, scale, Mnp)
+            oM, oWt = _eval_field(oW)
+            obones = [max(bw.items(), key=lambda kv: kv[1])[0] if bw else None
+                      for bw in oWt]
+            ob = {}
+            for i in range(len(ouv)):
+                ob.setdefault((round(float(ouv[i, 0]), 3),
+                               round(float(ouv[i, 1]), 3)), i)
+            nxt = {"uv": ouv, "pos": oM, "bone": obones, "buckets": ob}
+    return {"verts": fitted, "faces": render["faces"],
+            "face_uvs": render.get("face_uvs"), "uvs": render.get("uvs"),
+            "vweights": vweights,
+            # debug: aligned reference cage, its faces, and the cage moved to
+            # its matched body positions (for the debug-cages import option)
+            "_dbg": (caW, cfaces, caW + disp)}, nxt
+
+
+def _deformed_garment_fit(part, geom, place_mat, scale, parts, D, log,
+                          bind_pose=None):
+    """Build a fit dict from an ENGINE-deformed garment mesh (WrapDeformer
+    capture — Roblox's own wrap output, exact geometry, same topology/UVs as
+    the authored garment).
+
+    BIND-TWIN capture (part has 'bindCFrame' + rig has 'bindPose'): the wrap
+    was computed on an engine-built twin standing in the canonical 0-degree
+    bind stance, so the mesh arrives in BIND pose. Skin it onto the recorded
+    skeleton with exact per-part rigids: weight each vertex by proximity to
+    the body parts IN BIND POSE (limbs cleanly separated -> clean weights),
+    then rest position = sum_P w_P * D_P * bind_P^-1 * v. That is plain
+    linear-blend skinning — the same op the engine performs.
+
+    Legacy capture (no bind data): the mesh is already in the recorded pose —
+    place it 1:1 at the Handle's rest CFrame and weight by proximity to the
+    recorded rest boxes."""
+    import numpy as np
+    rv = np.asarray(geom["verts"], dtype=np.float64)
+
+    # PREFERRED: per-vertex skin labels captured with the wrap — each garment
+    # vertex knows which body part its nearest cage vertex belongs to. Rigid
+    # 1.0 weights to the true part, exactly like the body's own skinning; no
+    # proximity guessing, no cross-part smearing during motion. The mesh is
+    # wrapped in the recorded rest pose, so it is placed 1:1 at the Handle's
+    # rest CFrame and sits on the displayed body by construction.
+    vp = geom.get("vparts")
+    pnames = geom.get("partNames")
+    if vp and pnames:
+        # Placement: use the EXACT frame the recorder captured the mesh in
+        # (bindCFrame, root-normalized the same way the body's bind-stance D is
+        # built) — never the accessory re-anchor guess, which picks the nearest
+        # body part and can shift/rotate the whole garment.
+        bc = part.get("bindCFrame")
+        root_bp = None
+        if isinstance(bind_pose, dict):
+            root_bp = bind_pose.get("HumanoidRootPart")
+        if bc and len(bc) >= 12 and root_bp and len(root_bp) >= 12:
+            Mplace = _np_mat4(
+                roblox_components_to_blender_matrix(root_bp, scale).inverted()
+                @ roblox_components_to_blender_matrix(bc, scale))
+            if log:
+                log("    layered: {} placed via exact bindCFrame".format(
+                    part["name"]))
+        else:
+            Mplace = _np_mat4(place_mat)
+            if log:
+                log("    layered: {} placed via D[handle] fallback "
+                    "(no bindCFrame)".format(part["name"]))
+        W = _geom_local_to_world(rv, np.zeros(3), np.ones(3), scale, Mplace)
+        valid = {p["name"] for p in parts}
+        vweights = []
+        for i in range(len(W)):
+            li = int(vp[i]) if i < len(vp) else 0
+            nm = pnames[li - 1] if 1 <= li <= len(pnames) else None
+            vweights.append({nm: 1.0} if (nm and nm in valid) else {})
+        # Soften hard label boundaries: nearest-cage-vertex labels flip noisily
+        # where parts meet, and rigid 1.0 weights there tear the mesh the moment
+        # any pose is applied. Two smoothing passes over the garment's own
+        # adjacency keep interiors rigid while boundaries blend.
+        adj = {}
+        for f in geom["faces"]:
+            a, b, c = int(f[0]), int(f[1]), int(f[2])
+            adj.setdefault(a, set()).update((b, c))
+            adj.setdefault(b, set()).update((a, c))
+            adj.setdefault(c, set()).update((a, b))
+        for _ in range(2):
+            sm = []
+            for i in range(len(vweights)):
+                acc = dict(vweights[i])
+                ns = adj.get(i, ())
+                if ns:
+                    k = 0.5 / len(ns)
+                    for j in ns:
+                        for nm2, w2 in vweights[j].items():
+                            acc[nm2] = acc.get(nm2, 0.0) + k * w2
+                top = sorted(acc.items(), key=lambda kv: -kv[1])[:3]
+                s = sum(w for _, w in top) or 1.0
+                sm.append({k2: w / s for k2, w in top})
+            vweights = sm
+        if log:
+            log("    layered: {} skinned by wrap-derived labels ({} parts, "
+                "boundary-smoothed)".format(part["name"], len(pnames)))
+        return {"verts": W, "faces": geom["faces"],
+                "face_uvs": geom.get("face_uvs"), "uvs": geom.get("uvs"),
+                "vweights": vweights}
+
+    bc = part.get("bindCFrame")
+    use_bind = (bind_pose and bc and len(bc) >= 12)
+
+    if use_bind:
+        Mb = _np_mat4(roblox_components_to_blender_matrix(bc, scale))
+        Wb = _geom_local_to_world(rv, np.zeros(3), np.ones(3), scale, Mb)
+    else:
+        Wb = _geom_local_to_world(rv, np.zeros(3), np.ones(3), scale,
+                                  _np_mat4(place_mat))
+
+    # Body-part boxes — in BIND space when available, else recorded rest space.
+    # Each entry also carries the bind->recorded transform for that part.
+    boxes = []
+    for p in parts:
+        nm = p["name"]
+        if nm == part["name"] or p.get("layered") or D.get(nm) is None:
+            continue
+        if not (p.get("wrapTargetCage") or p.get("meshId")):
+            continue
+        Md = _np_mat4(D[nm])                       # recorded rest (Blender)
+        if use_bind:
+            bp = bind_pose.get(nm)
+            if not (bp and len(bp) >= 12):
+                continue
+            Mbind = _np_mat4(roblox_components_to_blender_matrix(bp, scale))
+            T = Md @ np.linalg.inv(Mbind)          # bind -> recorded rest
+            Mbox = Mbind
+        else:
+            T = np.eye(4)
+            Mbox = Md
+        sx, sy, sz = (float(x) for x in p.get("size", [1.0, 1.0, 1.0]))
+        half = np.array([sx / 2.0, sz / 2.0, sy / 2.0]) * scale
+        boxes.append((nm, Mbox[:3, :3], Mbox[:3, 3], half, T))
+    if not boxes:
+        use_bind = False
+
+    W = np.empty_like(Wb)
+    vweights = []
+    for i in range(len(Wb)):
+        v = Wb[i]
+        ds = []
+        for bi, (nm, R, t, half, T) in enumerate(boxes):
+            lv = R.T @ (v - t)
+            q = np.maximum(np.abs(lv) - half, 0.0)
+            ds.append((float((q * q).sum()), bi))
+        ds.sort(key=lambda x: x[0])
+        bw = {}
+        for dd, bi in ds[:3]:
+            bw[bi] = bw.get(bi, 0.0) + 1.0 / (dd + 1e-4)
+        s = sum(bw.values()) or 1.0
+        pos = np.zeros(3)
+        wdict = {}
+        for bi, w in bw.items():
+            w /= s
+            nm, _, _, _, T = boxes[bi]
+            pos += w * (T[:3, :3] @ v + T[:3, 3])
+            wdict[nm] = wdict.get(nm, 0.0) + w
+        W[i] = pos
+        vweights.append(wdict)
+    return {"verts": W, "faces": geom["faces"],
+            "face_uvs": geom.get("face_uvs"), "uvs": geom.get("uvs"),
+            "vweights": vweights}
+
+
+def _debug_cage_mesh(name, verts, faces, collection):
+    """Import raw wrap-cage geometry as a wireframe mesh (debug-cages option)."""
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(float(x) for x in v) for v in verts], [],
+                   [tuple(int(x) for x in f) for f in faces])
+    ob = bpy.data.objects.new(name, me)
+    ob.display_type = 'WIRE'
+    collection.objects.link(ob)
+    return ob
+
+
+def _garment_material(part, color, transp, assets, log):
+    """Material for a garment — SurfaceAppearance (colorMap) preferred, then a
+    classic texture, else flat colour. Mirrors _build_part_object's selection."""
+    if part.get("colorMap"):
+        cpath = assets.get_image_path(part.get("colorMap"))
+        if cpath:
+            def _sa(r):
+                return assets.get_image_path(r) if r else None
+            maps = {"color": cpath, "normal": _sa(part.get("normalMap")),
+                    "metalness": _sa(part.get("metalnessMap")),
+                    "roughness": _sa(part.get("roughnessMap"))}
+            return _surface_appearance_material(
+                part["name"], maps, part.get("colorMapAlpha"), color, transp, log)
+    if part.get("textureId"):
+        tpath = assets.get_image_path(part.get("textureId"))
+        if tpath:
+            return _image_material(part["name"], tpath, color, transp, log)
+    return _color_material(color, transp)
+
+
+def _build_layered_object(part, name, fit, scale, assets, arm_obj,
+                          collection, log, R):
+    """Build a garment object from a precomputed wrap fit (see _fit_garment),
+    soft-skinned to the body bones its cage regions map to. Returns
+    (obj, 'layered') or (None, None) to fall back to the rigid path."""
+    if fit is None:
+        return None, None
+    world = fit["verts"]; faces = fit["faces"]
+    face_uvs = fit["face_uvs"]; uvs = fit["uvs"]
+    vweights = fit["vweights"]
+
+    mesh = bpy.data.meshes.new(name + "_mesh")
+    bm = bmesh.new()
+    uv_layer = bm.loops.layers.uv.verify()
+    bmverts = [bm.verts.new((float(world[i, 0]), float(world[i, 1]),
+                             float(world[i, 2]))) for i in range(len(world))]
+    bm.verts.ensure_lookup_table()
+    n = len(bmverts)
+    nfu = len(face_uvs) if face_uvs else 0
+    for fi, tri in enumerate(faces):
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        if a >= n or b >= n or c >= n:
+            continue
+        try:
+            f = bm.faces.new((bmverts[a], bmverts[b], bmverts[c]))
+        except ValueError:
+            continue
+        for ci, (loop, vidx) in enumerate(zip(f.loops, (a, b, c))):
+            if face_uvs is not None:
+                bk = fi * 6 + ci * 2
+                u, v = (face_uvs[bk], face_uvs[bk + 1]) if bk + 1 < nfu else (0.0, 0.0)
+            elif uvs and vidx < len(uvs):
+                u, v = uvs[vidx]
+            else:
+                u, v = 0.0, 0.0
+            loop[uv_layer].uv = (u, 1.0 - v)
+    bm.to_mesh(mesh)
+    bm.free()
+
+    color = part.get("color", [0.7, 0.7, 0.7])
+    transp = float(part.get("transparency", 0.0))
+    mesh.materials.append(_garment_material(part, color, transp, assets, log))
+
+    obj = bpy.data.objects.new(name, mesh)
+    obj["rocorder_part_name"] = name
+    collection.objects.link(obj)
+
+    # Soft skinning: the wrap field's neighbour weights give each vertex a
+    # per-bone weight distribution, so a garment spanning a joint (sleeve over
+    # an elbow) bends there instead of tearing between two rigid islands.
+    groups = {}
+    for i, bw in enumerate(vweights):
+        for b, w in bw.items():
+            if b in R and w > 0.01:
+                groups.setdefault(b, []).append((i, w))
+    for b, items in groups.items():
+        vg = obj.vertex_groups.new(name=b)
+        for i, w in items:
+            vg.add([i], w, "REPLACE")
+
+    obj.parent = arm_obj
+    obj.matrix_parent_inverse = arm_obj.matrix_world.inverted()
+    mod = obj.modifiers.new("Armature", "ARMATURE")
+    mod.object = arm_obj
+    mod.use_vertex_groups = True
+    dom = name
+    if vweights and vweights[0]:
+        dom = max(vweights[0].items(), key=lambda kv: kv[1])[0]
+    obj["rocorder_bone"] = dom
+    return obj, "layered"
+
+
+class MeshFallbackTally(object):
+    """[2.1.4/MESHFALLBACK] Counts MeshParts that SILENTLY BECAME CUBES.
+
+    WHY THIS CLASS EXISTS. rg_MESH.blend shipped as "a textured Rivals
+    avatar". 117 of its 1,156 objects were 8-vertex boxes — MeshParts whose
+    asset fetch had failed — and no counter anywhere reported it. The per-
+    player log line said `boxes=117`, but that number cannot be read as a
+    defect: a Block part is CORRECTLY a box, so `boxes` mixes the intended
+    with the substituted. The only aggregate line in the file read
+    `totals: ... fallback_objs=0`, and `fallback_objs` is an unrelated dict
+    (parts built with no rig). So the file was describable as textured.
+
+    The distinction this class draws, and it is the whole point: a part is a
+    SUBSTITUTION only when it carried a `meshId` — the recorder saw real
+    geometry — and what got built was a box anyway. `reason` says which of the
+    fetch paths gave up. Nothing here infers; every record is appended at the
+    moment the geometry decision is made, from the part dict and the fetcher's
+    own `fail_reason` map.
+    """
+
+    # box-family kinds `_build_part_object` can return
+    BOX_KINDS = ("box", "box+decal", "clothed-box")
+
+    def __init__(self, import_meshes=True):
+        self.import_meshes = bool(import_meshes)
+        self.records = []            # one dict per substituted object
+        self.by_reason = {}
+        self.by_part_name = {}
+        self.mesh_ids = set()
+        self.meshpart_total = 0      # parts that carried a meshId at all
+        self.meshpart_built = 0      # ... and got real geometry
+
+    def note_meshpart(self, built_real):
+        self.meshpart_total += 1
+        if built_real:
+            self.meshpart_built += 1
+
+    def add(self, uid, part_name, mesh_id, kind, reason):
+        self.records.append({"uid": str(uid), "part": part_name,
+                             "meshId": str(mesh_id), "kind": kind,
+                             "reason": reason})
+        self.by_reason[reason] = self.by_reason.get(reason, 0) + 1
+        self.by_part_name[part_name] = self.by_part_name.get(part_name, 0) + 1
+        if mesh_id:
+            self.mesh_ids.add(str(mesh_id))
+        return reason
+
+    @property
+    def count(self):
+        return len(self.records)
+
+    def summary(self):
+        """A dict small enough to live in a scene custom property, and
+        complete enough that nobody has to open the log."""
+        return {
+            "fallback_meshparts": self.count,
+            "meshparts_total": self.meshpart_total,
+            "meshparts_real_geometry": self.meshpart_built,
+            "distinct_mesh_ids_lost": len(self.mesh_ids),
+            "by_reason": dict(sorted(self.by_reason.items(),
+                                     key=lambda kv: -kv[1])),
+            "by_part_name": dict(sorted(self.by_part_name.items(),
+                                        key=lambda kv: -kv[1])[:20]),
+            "import_meshes": self.import_meshes,
+        }
+
+    def headline(self):
+        """The one sentence that must appear in any honest description of the
+        file. Returned even when the count is 0 — a clean file should be able
+        to SAY it is clean, by the same code path."""
+        if self.meshpart_total == 0:
+            return "MESH FALLBACKS: 0 (this recording has no MeshParts)"
+        pct = 100.0 * self.count / max(1, self.meshpart_total)
+        if not self.import_meshes:
+            # An explicit box build is not SILENT — but the file is still boxes,
+            # and it must not be describable as textured either.
+            return ("BOX PROXY BUILD: meshes were DISABLED, so all {} MeshParts "
+                    "are 8-vertex box proxies. This file is NOT geometry."
+                    .format(self.count))
+        if self.count == 0:
+            return ("MESH FALLBACKS: 0 of {} MeshParts — every mesh resolved "
+                    "to real geometry".format(self.meshpart_total))
+        top = ", ".join("{}={}".format(k, v) for k, v in
+                        sorted(self.by_reason.items(), key=lambda kv: -kv[1]))
+        return ("MESH FALLBACKS: {} of {} MeshParts ({:.1f}%) SILENTLY BECAME "
+                "BOXES — {}. This file is NOT fully textured geometry."
+                .format(self.count, self.meshpart_total, pct, top))
+
+
 def _build_part_object(part, name, place, scale, assets, import_meshes,
                        arm_obj, collection, log, clothing=None,
                        apply_clothing=False, reproject=False,
-                       composite_atlas=None):
+                       composite_atlas=None, tally=None, player_uid=None):
     """Build ONE Blender object for a single part (body part, accessory, hat,
     or tool piece), skinned 100% to its bone via an Armature modifier. Keeping
     parts as separate objects (instead of one merged mesh) lets you select /
@@ -1642,6 +2800,7 @@ def _build_part_object(part, name, place, scale, assets, import_meshes,
 
     mesh_data = None
     body_tex = None
+    sa_maps = None
     r6_clothing_regions = None
     compositor_base = None
     # Stage 3a (single-canvas composite) was REVERTED: the R6 template reuses
@@ -1726,9 +2885,22 @@ def _build_part_object(part, name, place, scale, assets, import_meshes,
                 if reproject and _regions:
                     r6_clothing_regions = _regions
         if body_tex is None:
-            tref = part.get("textureId") or part.get("colorMap")
-            if tref:
-                body_tex = assets.get_image_path(tref)
+            if part.get("textureId"):
+                body_tex = assets.get_image_path(part.get("textureId"))
+            elif part.get("colorMap"):
+                # No classic texture — the part is driven by a SurfaceAppearance
+                # (layered clothing / modern accessory). Gather its PBR maps so
+                # the material honours alpha mode, normal, metalness, roughness.
+                body_tex = assets.get_image_path(part.get("colorMap"))
+                if body_tex:
+                    def _sa(ref):
+                        return assets.get_image_path(ref) if ref else None
+                    sa_maps = {
+                        "color":     body_tex,
+                        "normal":    _sa(part.get("normalMap")),
+                        "metalness": _sa(part.get("metalnessMap")),
+                        "roughness": _sa(part.get("roughnessMap")),
+                    }
 
     verts = None
     if mesh_data:
@@ -1738,8 +2910,13 @@ def _build_part_object(part, name, place, scale, assets, import_meshes,
                                    compositor_base=compositor_base)
     if verts:
         kind = "mesh-clothed" if (r6_clothing_regions or compositor_base) else "mesh"
-        materials.append(_image_material(name, body_tex, color, transp, log)
-                         if body_tex else _color_material(color, transp))
+        if sa_maps:
+            materials.append(_surface_appearance_material(
+                name, sa_maps, part.get("colorMapAlpha"), color, transp, log))
+        elif body_tex:
+            materials.append(_image_material(name, body_tex, color, transp, log))
+        else:
+            materials.append(_color_material(color, transp))
     else:
         # Classic R6 2D clothing: a Block body part (Torso / arms / legs) with
         # no mesh, when the player has a Shirt/Pants, becomes a box whose faces
@@ -1784,6 +2961,47 @@ def _build_part_object(part, name, place, scale, assets, import_meshes,
 
     obj = bpy.data.objects.new(name, mesh)
     obj["rocorder_part_name"] = name   # used by the per-part visibility pass
+
+    # ---------------------------------------------------------------- [2.1.4/MESHFALLBACK]
+    # THE SUBSTITUTION TEST. This part carried a meshId — the recorder saw real
+    # geometry on it — and what we just built is a box. Record it, and STAMP THE
+    # OBJECT, so the saved .blend carries the admission in its own data and an
+    # auditor never has to trust this run's log. `_mesh_wanted` is deliberately
+    # `meshId` only: a Block part with no meshId is a box because it IS one, and
+    # a meshType primitive (Head/Sphere/Wedge) is built by the primitive path on
+    # purpose. Neither is a substitution.
+    _mesh_ref = str(part.get("meshId") or "")
+    if _mesh_ref:
+        # The rig stores a CONTENT STRING ('rbxassetid://14523777364',
+        # 'https://assetdelivery.roblox.com/v1/asset/?id=7430071109', ...);
+        # AssetFetcher keys everything by the numeric id. Looking the reason up
+        # by the raw ref made every reason read 'unknown' — MEASURED on the
+        # first rg_MESH_r14 run, 1,112 of 1,112.
+        _mesh_wanted = _asset_id(_mesh_ref)
+        _is_box = kind in MeshFallbackTally.BOX_KINDS
+        if tally is not None:
+            tally.note_meshpart(not _is_box)
+        if _is_box:
+            if not import_meshes or assets is None:
+                _reason = "meshes_disabled"
+            elif not _mesh_wanted:
+                _reason = "unparsable_mesh_ref"
+            else:
+                _reason = assets.fail_reason.get(_mesh_wanted)
+                if _reason is None:
+                    # No recorded failure. Say WHICH silence this is instead of
+                    # collapsing three different conditions into "unknown".
+                    _c = assets._mesh_cache.get(_mesh_wanted, "absent")
+                    _reason = ("fetch_failed_unclassified" if _c is False
+                               else "geometry_empty" if _c != "absent"
+                               else "never_requested")
+            obj["rocorder_mesh_fallback"] = _reason
+            obj["rocorder_mesh_id"] = _mesh_wanted or _mesh_ref
+            obj["rocorder_mesh_ref"] = _mesh_ref
+            if tally is not None:
+                tally.add(player_uid, name, _mesh_wanted or _mesh_ref,
+                          kind, _reason)
+
     collection.objects.link(obj)
     vg = obj.vertex_groups.new(name=name)
     vg.add(list(range(len(mesh.vertices))), 1.0, "REPLACE")
@@ -1881,10 +3099,164 @@ def _windows_to_frame_intervals(windows, fps):
     return _merge_frame_intervals(out)
 
 
-def _keyframe_visibility(obj, windows, fps, last_frame):
+# [2.1.1/KEYCLAMP] How many frames of missing data are tolerated inside one
+# visible run before it is cut in two. The recorder is nominally 30 Hz and the
+# measured live rate was 29.34-29.77 Hz, so single dropped frames are normal and
+# must NOT chop an object in and out. Anything longer than this is a real gap.
+KEY_GAP_FRAMES = 6
+
+# [2.1.2/PADSPLIT] How far a keyed run is grown OUTWARD before it is intersected
+# with the declared span. This used to be KEY_GAP_FRAMES, i.e. one constant
+# doing two unrelated jobs: "is this hole a real gap" (needs 6) and "absorb
+# rounding slop at a run's edge" (needs 0-1). The second job is what shows an
+# entity INSIDE a presence gap.
+#
+# MEASURED 2026-08-17, `evidence/replay/blender/pad_probe.py`, values swept over
+# real recordings with the answer derived from the .blend artifact (visible
+# intervals off the hide_viewport f-curve, keyed intervals off the bone's
+# location f-curve) and, independently, from the .rec bytes:
+#
+#   pad                             6      3      1      0
+#   rivals gap window, object-frames VISIBLE inside a real 30-frame presence
+#   gap (uid 1182978458, slide 130.707 studs, scene frames 10994..11023)
+#                                  22     22     22      0
+#   ... object-frames visible beyond their own keys
+#                                3198   1644    590      0
+#   ... hide_viewport+hide_render keys
+#                                4640   4640   4640   4640
+#   matchmaking session, offender objects / object-frames
+#                                59/63  59/63  59/63    0/0
+#   ... visibility keys           1412   1413   1412   1412
+#
+# THE HIDE-KEY COUNT DOES NOT CHANGE. pad=0 costs nothing and is the only value
+# that empties the gap. 3 and 1 do NOT help, because the DECLARED span already
+# closes one frame into the gap — any pad at all re-opens exactly that frame.
+#
+# REGRESSION TESTED against the case the pad was introduced for ("84 junk keys
+# on the 43-object cure ladder"): cureW200/400/800/1600/3200 and the full
+# cure-violence-district session all report **0** visibility keys at pad 6, 1
+# AND 0. The 84 keys do not come back. If they ever do, the answer is to make
+# the OUTER edges of the first and last run tolerant, not to re-pad the interior
+# edges — the interior edges are the gap.
+KEY_RUN_PAD = 0
+
+
+def _keyed_frame_intervals(sample_arr, gap=KEY_GAP_FRAMES):
+    """Frame intervals actually covered by data, read from the SAMPLE ARRAY the
+    importer is about to write into the f-curves (8 floats/frame, frame at
+    index 0). Returns [(f_start, f_end|None), ...] with f_end EXCLUSIVE, in the
+    same convention as _windows_to_frame_intervals.
+
+    Derived from the samples, never from the rig's declaration — that is the
+    whole point (see [2.1.1/KEYCLAMP] below)."""
+    n = len(sample_arr) // 8
+    if n == 0:
+        return []
+    out = []
+    run_start = prev = int(round(sample_arr[0]))
+    for i in range(1, n):
+        f = int(round(sample_arr[i * 8]))
+        if f - prev > gap:
+            out.append((run_start, prev + 1))
+            run_start = f
+        prev = f
+    out.append((run_start, prev + 1))
+    return out
+
+
+def _intersect_frame_intervals(a, b):
+    """Intersect two lists of (start, end|None) frame intervals, end exclusive,
+    None meaning 'to the end of the recording'."""
+    INF = float("inf")
+    out = []
+    for s1, e1 in a:
+        for s2, e2 in b:
+            lo = max(s1, s2)
+            hi = min(INF if e1 is None else e1, INF if e2 is None else e2)
+            if hi > lo:
+                out.append((lo, None if hi == INF else int(hi)))
+    return _merge_frame_intervals(out)
+
+
+def _bone_keyed_intervals_from_action(arm_obj, gap=KEY_GAP_FRAMES):
+    """Same thing read back off the f-curves, for the non-batch path where no
+    sample accumulator exists. {bone_name: [(f_start, f_end_exclusive), ...]}."""
+    out = {}
+    ad = getattr(arm_obj, "animation_data", None)
+    if ad is None or ad.action is None:
+        return out
+    for fc in _iter_action_fcurves(ad.action):
+        dp = fc.data_path
+        if not dp.startswith('pose.bones["') or not dp.endswith("].location"):
+            continue
+        if fc.array_index != 0:
+            continue
+        try:
+            nm = dp.split('"')[1]
+        except IndexError:
+            continue
+        n = len(fc.keyframe_points)
+        if not n:
+            continue
+        co = [0.0] * (n * 2)
+        fc.keyframe_points.foreach_get("co", co)
+        frames = [int(round(co[i * 2])) for i in range(n)]
+        iv, run_start, prev = [], frames[0], frames[0]
+        for f in frames[1:]:
+            if f - prev > gap:
+                iv.append((run_start, prev + 1))
+                run_start = f
+            prev = f
+        iv.append((run_start, prev + 1))
+        out[nm] = iv
+    return out
+
+
+def _keyframe_visibility(obj, windows, fps, last_frame, keyed=None):
     """Keyframe hide_viewport + hide_render (CONSTANT interp) so `obj` is
-    visible only during `windows` (list of (fromT, toT|None) seconds)."""
+    visible only during `windows` (list of (fromT, toT|None) seconds).
+
+    [2.1.1/KEYCLAMP] When `keyed` is given (the frame intervals this object's
+    bone actually has samples for) the declared windows are INTERSECTED with it,
+    so an object is never shown on a frame it has no data for.
+
+    WHY, MEASURED 2026-08-16 on the matchmaking session: `RightHand~3`'s rig
+    span opened at t=66.695 (a whole-life FALLBACK, used because that column had
+    no partSpans) while the real data did not resume until t=67.45. For those
+    ~23 frames the bone was displayed holding its LAST KEY FROM THE PREVIOUS
+    LIFE, taken at t=66.49 — 6,390 world units away. Round 8's verify_equiv.py
+    caught it as "the collapsed object shows its wrong occupant"; it is really
+    "the object is visible inside a presence gap", which is a defect on the
+    2.0.1 path too. Collapse only amplified it from metres to kilometres,
+    because the stale pose then belongs to a different life.
+
+    This is also the user's "no interpolation across a gap" rule at the Blender
+    end: an entity absent from t=10 to t=40 is HIDDEN there, not tweened."""
     iv = _windows_to_frame_intervals(windows, fps)
+    if keyed:
+        # [2.1.2/PADSPLIT] Grow each keyed run outward by KEY_RUN_PAD — which is
+        # 0, and is NOT KEY_GAP_FRAMES. It used to be, and that single constant
+        # was doing two unrelated jobs; the padding job is what put the entity
+        # one frame INSIDE a real presence gap. The measurement, and the
+        # regression test against the "84 junk keys" case the pad was written
+        # for, are in the KEY_RUN_PAD block above.
+        #
+        # A run that reaches the end of the recording is still left open, which
+        # is a different thing from padding and is kept.
+        pad = KEY_RUN_PAD
+        padded = []
+        for i, (s, e) in enumerate(keyed):
+            s2 = max(1, s - pad)
+            if e is None:
+                e2 = None
+            else:
+                e2 = e + pad
+                if i == len(keyed) - 1 and e2 >= last_frame:
+                    e2 = None
+            padded.append((s2, e2))
+        iv = _intersect_frame_intervals(iv, _merge_frame_intervals(padded))
+    elif keyed is not None:
+        iv = []          # explicitly no data at all -> never show it
 
     # Always-visible fast path: one interval covering [<=1 .. end]. Leave the
     # object un-keyframed (no clutter for the common whole-recording part).
@@ -1912,6 +3284,465 @@ def _keyframe_visibility(obj, windows, fps, last_frame):
             if fc.data_path in ("hide_viewport", "hide_render"):
                 for kp in fc.keyframe_points:
                     kp.interpolation = "CONSTANT"
+
+
+# ============================================================================
+# [2.1.0/COLLAPSE] Revision collapse — one object per (entity, part), not per
+# (entity, REVISION, part).
+# ----------------------------------------------------------------------------
+# MEASURED on the Rivals rig (evidence/replay/blender): 66 players, 422
+# revisions, 11,444 revision-parts. 2.0.1 built one armature and one object per
+# revision, so a 28-entity scene became 8,314 Blender objects and scrubbed at
+# 5.6 fps.
+#
+# WHY THIS IS SAFE — the pose formula is  pose = T · D^-1 · R  (see the header
+# block at the top of this file). D is the canonical rest and R the bone rest;
+# both are derived from the SAME merged rig, and both cancel. The only part of
+# a revision that is genuinely per-life is `restCFrame` (the world CFrame the
+# character happened to occupy when that life spawned) — it moves the REST pose,
+# never the animation. So merging is exact provided:
+#   1. we only share an object between revisions whose part records agree on
+#      everything EXCEPT restCFrame (`_part_geom_key`), and
+#   2. we REBASE each later life's restCFrames into the first life's frame
+#      (`_rebase_transform`), because a raw merge would place life 3's hat at
+#      life 3's spawn point — thousands of studs from life 1's root — and both
+#      the rest pose and the float precision of the bone matrices would suffer.
+# Where (1) fails the part is NOT merged: it gets its own bone/object with a
+# '~N' suffix and the visibility keys decide which one is on screen. Every such
+# split is logged.
+#
+# WHAT MAKES (1) DECIDABLE AT ALL: per-part identity across revisions. The
+# recorder's ROCORDER/4 identity work is the same fix at the other end of the
+# pipeline — a column there carries (uid, revision, slot) instead of a bare
+# position. Here we are matching on the RIG's per-revision part records, which
+# is the /3-era equivalent and is weaker: it matches by NAME, and two different
+# accessories that happen to share a name would be told apart only by the
+# geometry key. MEASURED on the Rivals rig: 0 duplicate names inside any one
+# revision, so name+geometry is unambiguous there — but that is a property of
+# the data, not a guarantee of the format, and it is exactly what a native /4
+# reader would no longer have to assume.
+# ============================================================================
+
+# Fields that do NOT participate in "is this the same part?". `name` is compared
+# separately (the key is (name, geometry)); `restCFrame` is the per-life world
+# rest that provably cancels; `spans` is per-life presence, which is merged.
+_GEOM_IGNORE_FIELDS = ("restCFrame", "name", "spans")
+
+# Preference order for the anchor used to rebase one life onto another.
+_REBASE_ANCHORS = ("HumanoidRootPart", "LowerTorso", "Torso", "UpperTorso",
+                   "Head", "Handle")
+
+
+def _part_geom_key(part):
+    """Everything about a part record that can change what geometry
+    `_build_part_object` produces. Deliberately a WHOLE-RECORD hash minus the
+    known-irrelevant fields, not a whitelist: a whitelist silently collapses
+    parts that differ in a field nobody remembered to list."""
+    d = {k: v for k, v in part.items() if k not in _GEOM_IGNORE_FIELDS}
+    return json.dumps(d, sort_keys=True, default=str)
+
+
+def _rbx_matrix(comps):
+    """CFrame:GetComponents() row-major (x,y,z,R00..R22) -> 4x4, in ROBLOX
+    space (no axis swap): used only to rebase one rest frame onto another,
+    which must happen before the Blender conversion so the stored components
+    stay in the form the rest of the importer expects."""
+    return Matrix(((comps[3], comps[4], comps[5], comps[0]),
+                   (comps[6], comps[7], comps[8], comps[1]),
+                   (comps[9], comps[10], comps[11], comps[2]),
+                   (0.0, 0.0, 0.0, 1.0)))
+
+
+def _rbx_components(M):
+    return [M[0][3], M[1][3], M[2][3],
+            M[0][0], M[0][1], M[0][2],
+            M[1][0], M[1][1], M[1][2],
+            M[2][0], M[2][1], M[2][2]]
+
+
+def _rest_by_name(rig):
+    out = {}
+    for p in rig.get("parts") or []:
+        nm = p.get("name")
+        rcf = p.get("restCFrame")
+        if nm and rcf and len(rcf) >= 12 and nm not in out:
+            out[nm] = rcf
+    return out
+
+
+def _rebase_transform(ref_rig, cur_rig):
+    """X such that  X @ cur_rest  expresses cur_rig's rest frame in ref_rig's.
+    None when the two rigs share no usable anchor part (then they must not be
+    merged — there is no common frame to express them in)."""
+    a = _rest_by_name(ref_rig)
+    b = _rest_by_name(cur_rig)
+    anchor = None
+    for nm in _REBASE_ANCHORS:
+        if nm in a and nm in b:
+            anchor = nm
+            break
+    if anchor is None:
+        common = [nm for nm in a if nm in b]
+        if not common:
+            return None
+        anchor = sorted(common)[0]
+    try:
+        return _rbx_matrix(a[anchor]) @ _rbx_matrix(b[anchor]).inverted()
+    except ValueError:
+        return None
+
+
+def _resolve_parent_pose(name, eff, parent_of, R, Rinv, held_basis, _depth=0):
+    """[2.1.3/POSERESOLVE] The armature-space matrix Blender will ACTUALLY
+    evaluate for bone `name` on a frame where `name` has no column of its own.
+
+    The pose loop needs its parent's armature-space matrix to turn a world pose
+    into a bone basis. When the parent has a column in this frame that matrix
+    is simply `pose[parent]`. When it does NOT, the parent is still a bone in
+    a posed hierarchy and Blender still composes with it, so the matrix is:
+
+        eff(x) = eff(parent(x)) @ R[parent(x)]^-1 @ R[x] @ basis(x)
+        eff(root) = R[root] @ basis(root)
+
+    which is Blender's own `pose.matrix` recurrence with the bone's current
+    basis. `basis(x)` is the last basis we emitted for x (`held_basis`) or the
+    identity when x was never keyed — an unkeyed bone sits at its rest basis.
+
+    Returns None only for a name with no rest matrix, or past `_depth`, which
+    would mean a cycle in `parent_of`. The caller must treat None as "cannot
+    resolve" and say so out loud, NOT silently fall back to the world basis —
+    that fallback is the defect this function exists to remove.
+    """
+    m = eff.get(name)
+    if m is not None:
+        return m
+    rest = R.get(name)
+    if rest is None or _depth > 32:
+        return None
+    par = parent_of.get(name)
+    if par is None or par == name or par not in R:
+        m = rest
+    else:
+        pm = _resolve_parent_pose(par, eff, parent_of, R, Rinv, held_basis,
+                                  _depth + 1)
+        m = rest if pm is None else (pm @ Rinv[par] @ rest)
+    b = held_basis.get(name)
+    if b is not None:
+        m = m @ b
+    eff[name] = m
+    return m
+
+
+def _topo_order(parts, parent_of):
+    """Indices of `parts` with every parent before its children. Parts whose
+    parent is not in this life (accessories, the body root) come first."""
+    name_idx = {}
+    for i, p in enumerate(parts):
+        name_idx.setdefault(p["name"], i)
+    out, done = [], set()
+    progress = True
+    while progress:
+        progress = False
+        for i, p in enumerate(parts):
+            if i in done:
+                continue
+            par = parent_of.get(p["name"])
+            if (par is None or par == p["name"] or par not in name_idx
+                    or name_idx[par] in done):
+                out.append(i)
+                done.add(i)
+                progress = True
+    for i in range(len(parts)):        # cycle survivors, in file order
+        if i not in done:
+            out.append(i)
+    return out
+
+
+def _merge_lives_for_uid(uid, lives, log):
+    """Merge every life of one player into as few rigs as possible.
+
+    Returns a list of GROUPS. Normally exactly one. Each group is
+        {"rig": merged rig dict (parts/joints/partSpans/clothing/...),
+         "lives": [life_info, ...],
+         "colmap": {life_idx: [merged_part_name per .rec column]},
+         "windows": [(fromT, toT|None), ...],
+         "suffix": "" or "_G2"}
+    A second group appears only when a life shares no anchor part with the
+    first — i.e. there is no frame in which to express both.
+    """
+    groups = []
+    n_split = 0
+    for li in lives:
+        rig = li["rig"]
+        parts = [p for p in (rig.get("parts") or []) if p.get("name")]
+        spans = rig.get("partSpans")
+        target = None
+        X = None
+        for g in groups:
+            X = _rebase_transform(g["rig"], rig) if g["lives"] else Matrix.Identity(4)
+            if X is not None:
+                target = g
+                break
+        if target is None:
+            target = {"rig": {"userId": rig.get("userId"), "name": rig.get("name"),
+                              "displayName": rig.get("displayName"),
+                              "rigType": rig.get("rigType"),
+                              "parts": [], "joints": [], "partSpans": [],
+                              "clothing": rig.get("clothing"),
+                              "characterMeshes": rig.get("characterMeshes"),
+                              "externalParts": rig.get("externalParts"),
+                              "bindPose": rig.get("bindPose")},
+                      "lives": [], "colmap": {}, "windows": [],
+                      "_bykey": {}, "_used": {}, "_spans": {}, "_joints": set(),
+                      "suffix": "" if not groups else "_G{}".format(len(groups) + 1)}
+            groups.append(target)
+            X = Matrix.Identity(4)
+        # ---- absorb this life into `target` -----------------------------
+        # This life's own joint tree. The merge key includes the part's MERGED
+        # PARENT, which makes a split TRANSITIVE: if UpperTorso could not be
+        # shared, every bone under it gets its own copy too. That is not
+        # tidiness — a Blender bone has exactly one parent, so a shared child
+        # hanging off a split parent would be posed against whichever parent
+        # won, and the limb flies off. MEASURED as a 6,000-unit error on the
+        # matchmaking session before this rule existed.
+        plife = {}
+        for j in rig.get("joints") or []:
+            p0, p1 = j.get("part0"), j.get("part1")
+            if p0 and p1 and p0 != p1:
+                plife[p1] = p0
+        present = {p["name"] for p in parts}
+        colmap = [None] * len(parts)
+        name_to_merged = {}
+        for idx in _topo_order(parts, plife):
+            p = parts[idx]
+            q = dict(p)
+            rcf = q.get("restCFrame")
+            if rcf and len(rcf) >= 12 and X is not None:
+                try:
+                    q["restCFrame"] = _rbx_components(X @ _rbx_matrix(rcf))
+                except (ValueError, TypeError):
+                    pass
+            nm = q["name"]
+            par = plife.get(nm)
+            mpar = name_to_merged.get(par) if (par in present) else None
+            key = (nm, mpar, _part_geom_key(q))
+            merged = target["_bykey"].get(key)
+            if merged is None:
+                if nm in target["_used"]:
+                    target["_used"][nm] += 1
+                    merged = "{}~{}".format(nm, target["_used"][nm])
+                    n_split += 1
+                    log("    collapse: uid {} part {!r} cannot be shared "
+                        "between lives -> {!r}".format(uid, nm, merged))
+                else:
+                    target["_used"][nm] = 1
+                    merged = nm
+                q["name"] = merged
+                target["rig"]["parts"].append(q)
+                target["_bykey"][key] = merged
+                target["_spans"][merged] = []
+            name_to_merged[nm] = merged
+            colmap[idx] = merged
+            # presence: this life's spans for this column, else the whole life
+            if spans is not None and idx < len(spans) and spans[idx]:
+                for s in spans[idx]:
+                    target["_spans"][merged].append(
+                        [s[0], (s[1] if len(s) > 1 else None)])
+            else:
+                target["_spans"][merged].append([li["fromT"], li["toT"]])
+        for j in rig.get("joints") or []:
+            p0 = name_to_merged.get(j.get("part0"), j.get("part0"))
+            p1 = name_to_merged.get(j.get("part1"), j.get("part1"))
+            jk = (p0, p1, j.get("name"))
+            if jk in target["_joints"]:
+                continue
+            target["_joints"].add(jk)
+            jj = dict(j)
+            jj["part0"], jj["part1"] = p0, p1
+            target["rig"]["joints"].append(jj)
+        target["lives"].append(li)
+        target["colmap"][li["life_idx"]] = colmap
+        target["windows"].append((li["fromT"], li["toT"]))
+        if target["rig"].get("bindPose") is None and rig.get("bindPose"):
+            target["rig"]["bindPose"] = rig.get("bindPose")
+        if target["rig"].get("clothing") is None and rig.get("clothing"):
+            target["rig"]["clothing"] = rig.get("clothing")
+    for g in groups:
+        g["rig"]["partSpans"] = [g["_spans"].get(p["name"]) or None
+                                 for p in g["rig"]["parts"]]
+        for k in ("_bykey", "_used", "_spans", "_joints"):
+            g.pop(k, None)
+    if n_split:
+        log("  uid {}: {} part(s) could not be shared between lives "
+            "(geometry differs) — they got their own objects".format(uid, n_split))
+    return groups
+
+
+# ============================================================================
+# [2.1.0/BATCH] Batched f-curve writing.
+# ----------------------------------------------------------------------------
+# WHY: keyframe_points.insert() reallocates and copies the whole BezTriple array
+# on every insert, so filling one channel with N keys is O(N^2). add(N) once
+# followed by foreach_set() is O(N).
+#
+# MEASURED 2026-08-16, Blender 5.1.2, cure-violence-district windows, ONE binary
+# with `--legacy` flipping collapse/batch/window off. Raw JSON in
+# RO3D Bundle/evidence/replay/blender/results/r8/, table via ladder_table.py:
+#
+#     frames    200     400     800    1600    3200
+#     2.0.1    0.85    3.41   12.77   47.17  178.37  s   -> time ~ frames^1.92
+#     2.1.0    0.16    0.36    0.72    1.24    2.33  s   -> time ~ frames^0.95
+#     speedup  5.2x    9.5x   17.8x   38.2x   76.6x
+#
+# Per-doubling ratios 4.03/3.74/3.69/3.78 (quadratic) become 2.21/2.01/1.72/1.89
+# (linear). The KEYFRAME COUNT IS IDENTICAL on every rung (1,302,400 at 3,200),
+# so this is the same work without the memmove, not less work. That ladder has
+# 43 objects and 2 entities with no respawns, so it isolates BATCH alone.
+#
+# CORRECTION, 2026-08-16: this block previously cited
+# "evidence/replay/blender/kfbench" for N^1.82 -> N^0.97 and "129x at N=16,000".
+# THAT DIRECTORY HAS NEVER EXISTED and no such measurement was on disk anywhere.
+# The exponents above are the real, artifact-backed ones; 129x was never measured.
+# ============================================================================
+_LINEAR_ENUM = None
+
+
+def _linear_enum_value():
+    """The integer foreach_set('interpolation', ...) wants for LINEAR. DERIVED
+    at runtime by setting the enum by name and reading the int back, because
+    hard-coding 1 is exactly the kind of assumption this project keeps getting
+    burned by."""
+    global _LINEAR_ENUM
+    if _LINEAR_ENUM is not None:
+        return _LINEAR_ENUM
+    probe = bpy.data.objects.new("_rocorder_enum_probe", None)
+    try:
+        probe.location = (0.0, 0.0, 0.0)
+        probe.keyframe_insert(data_path="location", frame=1)
+        fc = next(iter(_iter_action_fcurves(probe.animation_data.action)))
+        fc.keyframe_points[0].interpolation = "LINEAR"
+        buf = [0]
+        fc.keyframe_points.foreach_get("interpolation", buf)
+        _LINEAR_ENUM = int(buf[0])
+    except Exception:
+        _LINEAR_ENUM = 1
+    finally:
+        ad = probe.animation_data
+        if ad and ad.action:
+            bpy.data.actions.remove(ad.action)
+        bpy.data.objects.remove(probe)
+    return _LINEAR_ENUM
+
+
+def _bulk_fill_fcurve(fc, frames, values, interp):
+    """Replace fc's keys with (frames[i], values[i]) using ONE resize and
+    foreach_set. Returns the key count actually present afterwards."""
+    n = len(frames)
+    kp = fc.keyframe_points
+    have = len(kp)
+    if have < n:
+        kp.add(n - have)
+    co = [0.0] * (2 * n)
+    hl = [0.0] * (2 * n)
+    hr = [0.0] * (2 * n)
+    for i in range(n):
+        x = frames[i]
+        y = values[i]
+        j = 2 * i
+        co[j] = x
+        co[j + 1] = y
+        hl[j] = x - 0.4
+        hl[j + 1] = y
+        hr[j] = x + 0.4
+        hr[j + 1] = y
+    kp.foreach_set("co", co)
+    kp.foreach_set("handle_left", hl)
+    kp.foreach_set("handle_right", hr)
+    kp.foreach_set("interpolation", [interp] * n)
+    fc.update()
+    return len(kp)
+
+
+def _fcurve_index(action):
+    idx = {}
+    for fc in _iter_action_fcurves(action):
+        idx[(fc.data_path, fc.array_index)] = fc
+    return idx
+
+
+def _write_bone_samples(arm_obj, samples, log):
+    """samples: {bone_name: array('f') of 8 floats per frame —
+    frame, loc x/y/z, quat w/x/y/z}. Writes all seven channels per bone in
+    bulk. Returns (keys_written, bones_written)."""
+    interp = _linear_enum_value()
+    live = {}
+    for name, arr in samples.items():
+        pb = arm_obj.pose.bones.get(name)
+        if pb is None or len(arr) < 8:
+            continue
+        pb.location = (arr[1], arr[2], arr[3])
+        pb.rotation_quaternion = (arr[4], arr[5], arr[6], arr[7])
+        pb.keyframe_insert(data_path="location", frame=arr[0])
+        pb.keyframe_insert(data_path="rotation_quaternion", frame=arr[0])
+        live[name] = arr
+    ad = arm_obj.animation_data
+    if ad is None or ad.action is None:
+        return 0, 0
+    idx = _fcurve_index(ad.action)
+    keys = 0
+    for name, arr in live.items():
+        n = len(arr) // 8
+        try:
+            esc = bpy.utils.escape_identifier(name)
+        except AttributeError:
+            esc = name
+        base = 'pose.bones["{}"].'.format(esc)
+        frames = [arr[i * 8] for i in range(n)]
+        for path, off, cnt in (("location", 1, 3), ("rotation_quaternion", 4, 4)):
+            for k in range(cnt):
+                fc = idx.get((base + path, k))
+                if fc is None:
+                    log("  WARN no f-curve for {}{}[{}] — {} keys dropped"
+                        .format(base, path, k, n))
+                    continue
+                keys += _bulk_fill_fcurve(
+                    fc, frames, [arr[i * 8 + off + k] for i in range(n)], interp)
+    return keys, len(live)
+
+
+def _write_object_samples(obj, arr, log, data_holder=None, lens_arr=None):
+    """Same for a plain object: arr is 8 floats per frame (frame, loc, quat).
+    lens_arr (camera) is 2 floats per frame (frame, lens) on `data_holder`."""
+    interp = _linear_enum_value()
+    n = len(arr) // 8
+    if n == 0:
+        return 0
+    obj.location = (arr[1], arr[2], arr[3])
+    obj.rotation_quaternion = (arr[4], arr[5], arr[6], arr[7])
+    obj.keyframe_insert(data_path="location", frame=arr[0])
+    obj.keyframe_insert(data_path="rotation_quaternion", frame=arr[0])
+    idx = _fcurve_index(obj.animation_data.action)
+    frames = [arr[i * 8] for i in range(n)]
+    keys = 0
+    for path, off, cnt in (("location", 1, 3), ("rotation_quaternion", 4, 4)):
+        for k in range(cnt):
+            fc = idx.get((path, k))
+            if fc is None:
+                continue
+            keys += _bulk_fill_fcurve(
+                fc, frames, [arr[i * 8 + off + k] for i in range(n)], interp)
+    if data_holder is not None and lens_arr:
+        m = len(lens_arr) // 2
+        data_holder.lens = lens_arr[1]
+        data_holder.keyframe_insert(data_path="lens", frame=lens_arr[0])
+        idx2 = _fcurve_index(data_holder.animation_data.action)
+        fc = idx2.get(("lens", 0))
+        if fc is not None:
+            keys += _bulk_fill_fcurve(fc,
+                                      [lens_arr[i * 2] for i in range(m)],
+                                      [lens_arr[i * 2 + 1] for i in range(m)],
+                                      interp)
+    return keys
 
 
 # ----------------------------------------------------------------------------
@@ -1958,6 +3789,7 @@ def _expand_lives(rig_players, log):
                     "clothing": rev.get("clothing"),
                     "characterMeshes": rev.get("characterMeshes"),
                     "externalParts": rev.get("externalParts"),
+                    "bindPose": rev.get("bindPose"),
                 }
                 lives.append({
                     "uid": uid,
@@ -2053,14 +3885,52 @@ def compute_canonical_rest_poses(player_rig, scale, force_standard_r6=True):
         if c0 and len(c0) >= 12 and c1 and len(c1) >= 12:
             c0c1[(p0, p1)] = (c0, c1)
 
+    # Fill in any MISSING standard hierarchy links. When the recorder captured
+    # no (or few) Motor6D joints — e.g. Catalog Avatar Creator previews report
+    # rigType=R15 with joints=0 — every part would otherwise be an unparented
+    # root and its bone would aim along the part's local axis (which points at
+    # the camera for an upright avatar). Real captured joints take precedence;
+    # we only add links the joints didn't already provide.
+    name_set = {p["name"] for p in parts}
+    std_hier = _R6_HIER if rig_type == "R6" else _R15_HIER
+    synthesized = 0
+    for child, parent in std_hier.items():
+        if child in name_set and parent in name_set and child not in parent_of:
+            parent_of[child] = parent
+            children_of.setdefault(parent, []).append(child)
+            synthesized += 1
+
     names = [p["name"] for p in parts]
     rest_cf = {p["name"]: p.get("restCFrame") for p in parts}
 
     D = {}
     roots = [n for n in names if n not in parent_of]
-    queue = list(roots)
-    for r in roots:
-        D[r] = Matrix.Identity(4)
+    # A part is "rootless" if no Motor6D targets it — that's the real body root
+    # AND every accessory/garment (they attach via welds, not Motor6D). Only the
+    # body root(s) — the rootless parts that actually have Motor6D children —
+    # anchor the canonical pose at the origin. Accessories are placed later,
+    # relative to the primary root, so the rest/bind pose shows them ON the body
+    # instead of collapsed at the origin.
+    tree_roots = [n for n in roots if children_of.get(n)]
+    primary_root = None
+    for pref in ("HumanoidRootPart", "LowerTorso", "Torso", "UpperTorso"):
+        if pref in tree_roots:
+            primary_root = pref
+            break
+    if primary_root is None:
+        primary_root = tree_roots[0] if tree_roots else (roots[0] if roots else None)
+    root_rest_inv = None
+    rcf_root = rest_cf.get(primary_root) if primary_root else None
+    if rcf_root and len(rcf_root) >= 12:
+        root_rest_inv = roblox_components_to_blender_matrix(rcf_root, scale).inverted()
+
+    queue = []
+    for n in tree_roots:
+        D[n] = Matrix.Identity(4)
+        queue.append(n)
+    if primary_root and primary_root not in D:
+        D[primary_root] = Matrix.Identity(4)
+        queue.append(primary_root)
 
     while queue:
         parent = queue.pop(0)
@@ -2074,25 +3944,94 @@ def compute_canonical_rest_poses(player_rig, scale, force_standard_r6=True):
                 c1m = roblox_components_to_blender_matrix(c1, scale)
                 D[child] = D[parent] @ c0m @ c1m.inverted()
             else:
+                # No C0/C1 for this link (synthesized hierarchy, or a partially
+                # captured rig). Place the child from its recorded rest RELATIVE
+                # to the primary root — the root sits at the origin, so absolute
+                # world restCFrames would fling the body out to the in-game
+                # coordinates and split it from the root.
                 rcf = rest_cf.get(child)
-                D[child] = (roblox_components_to_blender_matrix(rcf, scale)
-                            if rcf and len(rcf) >= 12
-                            else D.get(parent, Matrix.Identity(4)).copy())
+                if rcf and len(rcf) >= 12 and root_rest_inv is not None:
+                    D[child] = root_rest_inv @ roblox_components_to_blender_matrix(rcf, scale)
+                elif rcf and len(rcf) >= 12:
+                    D[child] = roblox_components_to_blender_matrix(rcf, scale)
+                else:
+                    D[child] = D.get(parent, Matrix.Identity(4)).copy()
             queue.append(child)
 
+    # Unparented accessories / orphans: place at recorded rest RELATIVE to the
+    # primary body root (which sits at the origin), so the bind pose keeps them
+    # attached to the body. D affects only the rest pose — every vertex still
+    # animates to its recorded world T — but a correct rest pose is what makes
+    # the import legible and lets layered-garment fitting be judged.
     for name in names:
         if name in D:
             continue
         rcf = rest_cf.get(name)
-        D[name] = (roblox_components_to_blender_matrix(rcf, scale)
-                   if rcf and len(rcf) >= 12 else Matrix.Identity(4))
+        if rcf and len(rcf) >= 12 and root_rest_inv is not None:
+            D[name] = root_rest_inv @ roblox_components_to_blender_matrix(rcf, scale)
+        elif rcf and len(rcf) >= 12:
+            D[name] = roblox_components_to_blender_matrix(rcf, scale)
+        else:
+            D[name] = Matrix.Identity(4)
+
+    # BIND-STANCE display rest (recordings with a bindPose from the engine
+    # twin). The recorded restCFrames are an animation snapshot — mid-run they
+    # make the whole rest pose look like running, and force the engine-wrapped
+    # garment to be blend-skinned (= deformed) even at rest. Overlaying the
+    # twin's bind stance gives a clean neutral rest; the animation is
+    # unaffected (the pose formula T·D^-1·R cancels D). Body parts snap to
+    # their bind CFrames; accessories re-anchor to their nearest body part via
+    # recorded-rest relative offsets (weld offsets are pose-invariant).
+    bind_pose = player_rig.get("bindPose")
+    if isinstance(bind_pose, dict) and bind_pose:
+        counts = {}
+        for p in parts:
+            counts[p["name"]] = counts.get(p["name"], 0) + 1
+        root_bp = bind_pose.get("HumanoidRootPart")
+        if root_bp and len(root_bp) >= 12:
+            root_inv_b = roblox_components_to_blender_matrix(root_bp, scale).inverted()
+            bind = {}
+            for p in parts:
+                nm = p["name"]
+                bp_ = bind_pose.get(nm)
+                if (bp_ and len(bp_) >= 12 and counts[nm] == 1
+                        and (p.get("wrapTargetCage") or nm == "HumanoidRootPart"
+                             or nm == "Head")):
+                    bind[nm] = root_inv_b @ roblox_components_to_blender_matrix(bp_, scale)
+            if len(bind) >= 4:
+                for nm, M in bind.items():
+                    D[nm] = M
+                for p in parts:
+                    nm = p["name"]
+                    if nm in bind:
+                        continue
+                    rcf = rest_cf.get(nm)
+                    if not (rcf and len(rcf) >= 12):
+                        continue
+                    pw = Vector((rcf[0], rcf[1], rcf[2]))
+                    best, bestd = None, None
+                    for q in parts:
+                        qn = q["name"]
+                        if qn not in bind or qn == "HumanoidRootPart":
+                            continue
+                        qcf = rest_cf.get(qn)
+                        if not (qcf and len(qcf) >= 12):
+                            continue
+                        dd = (pw - Vector((qcf[0], qcf[1], qcf[2]))).length_squared
+                        if bestd is None or dd < bestd:
+                            bestd, best = dd, qn
+                    if best:
+                        Mq = roblox_components_to_blender_matrix(rest_cf[best], scale)
+                        Mp = roblox_components_to_blender_matrix(rcf, scale)
+                        D[nm] = bind[best] @ Mq.inverted() @ Mp
 
     return D, parent_of, children_of, c0c1, roots, skipped_self_loops, overridden_joints
 
 
-def compute_joint_pivots(player_rig, D, c0c1, scale):
+def compute_joint_pivots(player_rig, D, c0c1, scale, parent_of=None):
     head_pivot = {}
     tail_pivots = {}
+    # Exact pivots from Motor6D C0 where captured.
     for (p0, p1), (c0, _c1) in c0c1.items():
         if p0 not in D:
             continue
@@ -2100,6 +4039,17 @@ def compute_joint_pivots(player_rig, D, c0c1, scale):
         pivot = (D[p0] @ c0m).translation.copy()
         head_pivot[p1] = pivot
         tail_pivots.setdefault(p0, []).append(pivot)
+    # Fallback for links with no C0/C1 (synthesized or partially-captured rigs):
+    # estimate the joint as the midpoint between the parent and child rest
+    # centres. This keeps bones running parent->child along the body instead of
+    # aiming at the camera.
+    if parent_of:
+        for child, parent in parent_of.items():
+            if child in head_pivot or child not in D or parent not in D:
+                continue
+            pivot = (D[parent].translation + D[child].translation) * 0.5
+            head_pivot[child] = pivot
+            tail_pivots.setdefault(parent, []).append(pivot)
     return head_pivot, tail_pivots
 
 
@@ -2108,7 +4058,8 @@ def compute_joint_pivots(player_rig, D, c0c1, scale):
 # ----------------------------------------------------------------------------
 def build_player(player_rig, label, scale, collection, log, force_standard_r6=True,
                  assets=None, import_meshes=False, apply_clothing=False,
-                 reproject=False):
+                 reproject=False, debug_cages=False, player_uid=None,
+                 tally=None):
     parts = [p for p in player_rig.get("parts", []) if p.get("name")]
     if not parts:
         log("  no parts in rig — skipping player")
@@ -2117,8 +4068,13 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
     (D, parent_of, _children_of, c0c1, roots,
      skipped_self_loops, overridden_joints) = compute_canonical_rest_poses(
         player_rig, scale, force_standard_r6=force_standard_r6)
-    head_pivot, tail_pivots = compute_joint_pivots(player_rig, D, c0c1, scale)
+    head_pivot, tail_pivots = compute_joint_pivots(player_rig, D, c0c1, scale,
+                                                   parent_of=parent_of)
     order = [p["name"] for p in parts]
+    if not player_rig.get("joints"):
+        log("  no Motor6D joints captured — synthesized standard {} hierarchy "
+            "({} parent links) so bones follow the body".format(
+                player_rig.get("rigType", "R15"), len(parent_of)))
 
     if skipped_self_loops:
         log("  *** skipped {} self-loop joints (these would have broken "
@@ -2186,11 +4142,13 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
                     ) * scale
                     length = max(extent, 2.0 * d_len, 0.1)
                 else:
-                    # head sits at the part center exactly — fall back to local Y
-                    local_y = Vector((Qd[0][1], Qd[1][1], Qd[2][1]))
-                    if local_y.length < 1e-6:
-                        local_y = Vector((0.0, 0.0, 1.0))
-                    direction = local_y.normalized()
+                    # head sits at the part center (no parent joint — e.g. a
+                    # stray accessory). Aim a short stub straight UP in world
+                    # space. The part matrix's local Y is unreliable here: mesh
+                    # verts are pre-swapped, so for an upright avatar that axis
+                    # points at the camera (this was the "bones stick out toward
+                    # the facing direction" bug).
+                    direction = Vector((0.0, 0.0, 1.0))
                     length = max(abs(float(size[1])) * scale, 0.1)
                 tail = head + direction * length
 
@@ -2262,12 +4220,105 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
     collection.children.link(acc_coll)
 
     mesh_stats = {"mesh": 0, "box": 0, "box+decal": 0}
+    # [2.1.4/MESHFALLBACK] index into the shared tally so this character's
+    # substitutions are its OWN slice, not a uid filter (one uid can be built
+    # twice — a life and a merge group — and a uid filter would double count).
+    _fb_mark = len(tally.records) if tally is not None else 0
     skipped_parts = []
     part_objs = []
 
     # Clothing now uses a direct UV remap through Roblox's compositor base
     # meshes (per part, inside _build_part_object) — no atlas bake needed.
     composite_atlas = None
+
+    # Layered clothing: build the body's WrapTarget cage surface, then fit each
+    # garment IN WrapLayer.Order — every layer's deformed outer cage becomes the
+    # wrap target for the next, so stacked garments sit on each other instead of
+    # inside each other. Fits are precomputed here; the loop below consumes them.
+    layered_fits = {}
+    if import_meshes and assets is not None and any(p.get("layered") for p in parts):
+        tgt = None
+        dbg_body = [] if debug_cages else None
+        try:
+            tgt = _build_target_surface(parts, D, scale, assets, log,
+                                        debug_out=dbg_body)
+        except Exception as e:
+            log("    layered: target surface build failed ({}) — rigid fallback".format(e))
+        for q in sorted([p for p in parts if p.get("layered")],
+                        key=lambda p: p.get("wrapOrder") or 0):
+            # PREFERRED: the recorder's engine-deformed capture (WrapDeformer)
+            # — Roblox's own wrap output. Exact geometry, no reconstruction.
+            dg = q.get("deformedGeom")
+            if not dg and player_uid is not None:
+                # Self-heal a save-race: the capture may have finished a moment
+                # AFTER rig.json was written (measured: 1 s late). The file name
+                # is deterministic — use it if the topology matches the garment.
+                cand = "deformed_{}_{}".format(player_uid, q["name"])
+                g_try = assets.get_mesh_by_name(cand)
+                if g_try:
+                    rmesh = assets.get_mesh(q.get("meshId")) if q.get("meshId") else None
+                    if rmesh is None or len(rmesh["verts"]) == len(g_try["verts"]):
+                        log("    layered: {} pointer missing -> SELF-HEALED "
+                            "from {} (capture finished after save)".format(
+                                q["name"], cand))
+                        dg = cand
+                    else:
+                        log("    layered: {} candidate {} topology mismatch — "
+                            "ignored (stale capture?)".format(q["name"], cand))
+            if dg:
+                g = assets.get_mesh_by_name(dg)
+                if g:
+                    try:
+                        layered_fits[q["name"]] = _deformed_garment_fit(
+                            q, g, D.get(q["name"], Matrix.Identity(4)),
+                            scale, parts, D, log,
+                            bind_pose=player_rig.get("bindPose"))
+                        log("    layered: {} <- ENGINE-deformed mesh ({}{})".format(
+                            q["name"], dg,
+                            ", bind-pose skinned" if (player_rig.get("bindPose")
+                                and q.get("bindCFrame")) else ""))
+                        continue
+                    except Exception as e:
+                        log("    layered: {} deformed-mesh build failed ({}) — "
+                            "wrap fallback".format(q["name"], e))
+                else:
+                    log("    layered: {} deformedGeom '{}' not on disk — "
+                        "wrap fallback".format(q["name"], dg))
+            # FALLBACK: wrap reconstruction from the cages (pre-WrapDeformer
+            # recordings or capture failure). LOUD so a missing engine capture
+            # can never masquerade as the new pipeline again.
+            log("    layered: {} *** FALLBACK wrap reconstruction — no engine "
+                "capture available ***".format(q["name"]))
+            if tgt is None:
+                continue
+            try:
+                fitres, tgt_next = _fit_garment(
+                    q, tgt, scale, D.get(q["name"], Matrix.Identity(4)),
+                    assets, log)
+            except Exception as e:
+                log("    layered: {} fit failed ({}) — rigid fallback".format(
+                    q["name"], e))
+                fitres, tgt_next = None, None
+            if fitres is not None:
+                layered_fits[q["name"]] = fitres
+            if tgt_next is not None:
+                tgt = tgt_next
+        # Debug-cages: import the raw wrap inputs as wireframes so garment-fit
+        # problems can be SEEN — the body cage, each garment's aligned reference
+        # cage (shows the reference pose vs the body), and the deformed cage
+        # (shows where the UV correspondence sends it).
+        if debug_cages and (dbg_body or layered_fits):
+            dcoll = bpy.data.collections.new(label + "_DEBUG_cages")
+            collection.children.link(dcoll)
+            for nm, V, F in (dbg_body or []):
+                _debug_cage_mesh("DBG_body_" + nm, V, F, dcoll)
+            for nm, fitres in layered_fits.items():
+                dbg = fitres.get("_dbg")
+                if dbg:
+                    caW_d, cf_d, def_d = dbg
+                    _debug_cage_mesh("DBG_ref_" + nm, caW_d, cf_d, dcoll)
+                    _debug_cage_mesh("DBG_deformed_" + nm, def_d, cf_d, dcoll)
+            log("    layered: DEBUG cages imported into {}_DEBUG_cages".format(label))
 
     for p in parts:
         name = p["name"]
@@ -2292,12 +4343,36 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
 
         place = D.get(name, Matrix.Identity(4))
         target = body_coll if name in jointed else acc_coll
+
+        # Layered garment with a precomputed wrap fit. On any shortfall (old
+        # recording without the inner cage, build error) fall through to the
+        # normal rigid placement so we never regress below the old behaviour.
+        if p.get("layered") and name in layered_fits:
+            try:
+                lobj, lkind = _build_layered_object(
+                    p, name, layered_fits[name], scale, assets, arm_obj,
+                    acc_coll, log, R)
+            except Exception as e:
+                log("    layered: {} build failed ({}) — rigid fallback".format(name, e))
+                lobj, lkind = None, None
+            if lobj is not None:
+                lobj["rocorder_user_id"] = arm_obj.get("rocorder_user_id", "")
+                part_objs.append(lobj)
+                mesh_stats[lkind] = mesh_stats.get(lkind, 0) + 1
+                # [2.1.4/MESHFALLBACK] a layered garment that BUILT is a
+                # MeshPart that got real geometry; count it so the denominator
+                # is every MeshPart, not only the ones the rigid path saw.
+                if tally is not None and p.get("meshId"):
+                    tally.note_meshpart(True)
+                continue
+
         obj, kind = _build_part_object(p, name, place, scale, assets,
                                        import_meshes, arm_obj, target, log,
                                        clothing=player_rig.get("clothing"),
                                        apply_clothing=apply_clothing,
                                        reproject=reproject,
-                                       composite_atlas=composite_atlas)
+                                       composite_atlas=composite_atlas,
+                                       tally=tally, player_uid=player_uid)
         if obj is None:
             skipped_parts.append((name, "no geometry produced"))
             continue
@@ -2309,9 +4384,26 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
         log("  parts skipped (no geometry):")
         for name, reason in skipped_parts:
             log("    {}: {}".format(name, reason))
-    log("  built {} part objects — meshes={} boxes={} box+decal={}".format(
-        len(part_objs), mesh_stats.get("mesh", 0), mesh_stats.get("box", 0),
-        mesh_stats.get("box+decal", 0)))
+    # [2.1.4/MESHFALLBACK] `boxes=` alone was never readable as a defect — a
+    # Block part is CORRECTLY a box. `mesh-fallbacks=` is the subset of those
+    # boxes that were supposed to be meshes, so this line now separates the
+    # intended from the substituted instead of adding them together.
+    _fb_here = tally.records[_fb_mark:] if tally is not None else []
+    log("  built {} part objects — meshes={} boxes={} box+decal={} layered={} "
+        "mesh-fallbacks={}".format(
+            len(part_objs), mesh_stats.get("mesh", 0), mesh_stats.get("box", 0),
+            mesh_stats.get("box+decal", 0), mesh_stats.get("layered", 0),
+            len(_fb_here)))
+    if _fb_here:
+        _r = {}
+        for _rec in _fb_here:
+            _r[_rec["reason"]] = _r.get(_rec["reason"], 0) + 1
+        log("  *** {} MeshPart(s) on this character became BOXES: {}".format(
+            len(_fb_here), ", ".join("{}={}".format(k, v) for k, v in
+                                     sorted(_r.items(), key=lambda kv: -kv[1]))))
+        for _rec in _fb_here[:12]:
+            log("      {:24s} meshId={} -> {}".format(
+                _rec["part"], _rec["meshId"], _rec["reason"]))
 
     # per-part detail so we can see WHY each part is a mesh vs a box
     log("  part detail:")
@@ -2322,8 +4414,17 @@ def build_player(player_rig, label, scale, collection, log, force_standard_r6=Tr
         if p.get("meshId"): bits.append("meshId")
         if p.get("meshType"): bits.append("meshType=" + str(p.get("meshType")))
         if p.get("textureId"): bits.append("textureId")
-        if p.get("colorMap"): bits.append("colorMap")
+        if p.get("colorMap"):
+            sa = "colorMap"
+            if p.get("colorMapAlpha"): sa += "(" + str(p["colorMapAlpha"]) + ")"
+            for m, tag in (("normalMap", "N"), ("metalnessMap", "M"),
+                           ("roughnessMap", "R")):
+                if p.get(m): sa += tag
+            bits.append(sa)
         if p.get("decals"): bits.append("decals={}".format(len(p["decals"])))
+        if p.get("layered"):
+            bits.append("layered" + ("+cage" if p.get("cageMeshId") else "-NOCAGE"))
+        if p.get("wrapTargetCage"): bits.append("wrapTarget")
         log("    {:24s} {}".format(nm, " ".join(bits)))
     clothing = player_rig.get("clothing")
     if clothing:
@@ -2371,7 +4472,50 @@ def _short_matrix(m):
 def import_replay(context, filepath, scale, set_fps, build_armature,
                   force_standard_r6, import_meshes, roblosecurity, cache_dir,
                   debug, report, apply_classic_clothing=True,
-                  clothing_reproject=False):
+                  clothing_reproject=False, debug_cages=False,
+                  collapse_revisions=True, batch_keyframes=True,
+                  window_lives=True, clamp_visibility=True):
+    """All four default ON. They are switches, not dead code: passing False for
+    all four restores the exact 2.0.1 path, which is how the before/after ladder
+    in evidence/replay/blender was measured with ONE binary.
+
+    collapse_revisions WAS OFF for one round. THAT WAS WRONG, and the reason it
+    was wrong is worth keeping.
+    -------------------------------------------------------------------------
+    Round 8 read verify_equiv.py as "collapse puts uid 6038912592's RightHand
+    6,390 studs from the body at frames 1441/2017" and switched collapse off.
+    verify_equiv.py compares against the 2.0.1 path and TREATS 2.0.1 AS GROUND
+    TRUTH. Nobody had tested that assumption.
+
+    hand_probe.py tests it without a reference, by asking whether the hand is
+    attached to its own torso. MEASURED, matchmaking, frames 1441 and 2017,
+    parts of that uid further than 100 studs from the median of the others:
+
+        2.0.1                (collapse off, clamp off) : 4 of 4  DETACHED
+        shipping default 2.1.0 (collapse off, clamp on) : 4 of 4  DETACHED
+        legacy + clamp       (collapse off, clamp on)  : 4 of 4  DETACHED
+        collapse + clamp     (collapse ON,  clamp on)  : 0 of 4  ATTACHED
+
+    At frame 1441 the 2.0.1 build has LowerTorso.002 and UpperTorso.002 at
+    (6928,-1947,4004) while RightLowerArm.002 and RightHand.002 — THE SAME
+    LIFE's own parts, same '.002' suffix — sit at (653,-5466,8012). With
+    collapse on, all four land within 1.2 studs of each other.
+
+    So the arm defect is REAL, is present in 2.0.1 and in the collapse-off
+    default, and COLLAPSE IS WHAT REPAIRS IT. The feature had been switched off
+    for causing the bug it fixes. Evidence:
+    evidence/replay/blender/results/r9/{hand_probe.json,REFERENCE_WAS_WRONG.md}.
+
+    INFERRED, not isolated: the repair is `_rebase_transform` putting every
+    life's restCFrame into one frame. Lives 3 and 4 of that player captured 2
+    and 3 joints against life 1's 15, so D and R stop cancelling in T·D^-1·R;
+    the rebase normalises them. The correlation is exact over four
+    configurations but the rebase itself has not been isolated.
+
+    What Round 8 got right and still stands: batch_keyframes alone is
+    BIT-IDENTICAL to 2.0.1 (max delta 0.0 over 803 group-frames), and on a SHORT
+    WINDOW collapse changes nothing because a 3.3 s window has no respawns —
+    there the 8,314 -> 1,160 object reduction is entirely window_lives."""
     log_lines = []
     log_path = None
     if debug:
@@ -2420,10 +4564,17 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
 
         fmt_name = header.get("format")
         log("header.format = {}".format(fmt_name))
-        if fmt_name != "ROCORDER/3":
-            report({"ERROR"},
-                   "This importer needs ROCORDER/3 (got '{}'). Re-record.".format(fmt_name))
-            log("FATAL wrong format")
+        if fmt_name != READS_REC_FORMAT:
+            if fmt_name == "ROCORDER/4":
+                msg = ("This is a ROCORDER/4 recording; this importer reads "
+                       "ROCORDER/3 only. Convert it first with "
+                       "recorder_v2/v4_to_v3.py and import the '__as_v3' "
+                       "folder it writes. Do NOT re-record.")
+            else:
+                msg = ("This importer needs ROCORDER/3 (got '{}'). Re-record."
+                       .format(fmt_name))
+            report({"ERROR"}, msg)
+            log("FATAL wrong format: " + str(fmt_name))
             flush_log()
             return {"CANCELLED"}
 
@@ -2514,8 +4665,15 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
     scene.collection.children.link(root_coll)
 
     players = {}
+    # [2.1.4/MESHFALLBACK] NOTE ON THE NAME. `fallback_objs` below is NOT this
+    # counter and never was — it is the no-rig object dict, and the only
+    # aggregate line this file printed said `fallback_objs=0` on an import that
+    # had substituted 117 cubes for meshes. The mesh substitution counter is
+    # `mesh_tally`, and the two are kept visibly apart on purpose.
+    mesh_tally = MeshFallbackTally(import_meshes=import_meshes)
     fallback_objs = {}
     fallback_quat = {}
+    fallback_samples = {}
     player_colls = {}
 
     # Lazy: only create a camera object when we actually see camera data.
@@ -2547,6 +4705,29 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
     # life each. Multi-life players get one armature per life in their own
     # sub-collection, with visibility keyframed at the life boundaries.
     all_lives = _expand_lives(rig_players, log)
+
+    # [2.1.0/WINDOW] Drop lives that cannot appear in the frames we were given.
+    # 2.0.1 built every life in the .rig.json up front, so a 100-frame window of
+    # Rivals still built all 422 lives and 11,444 part objects — MEASURED 524 s
+    # for 100 frames, longer than 3,200 frames of a 2-entity session. A life
+    # whose [fromT, toT) does not intersect the recording's own time range has
+    # no frames to key and is not built. This is not culling: it is refusing to
+    # build objects for data that is not in the file.
+    t_first = frames[0][0]
+    t_last = frames[-1][0]
+    if window_lives and all_lives:
+        keep = []
+        for li in all_lives:
+            to_t = li["toT"]
+            if li["fromT"] <= t_last and (to_t is None or to_t >= t_first):
+                keep.append(li)
+        if len(keep) != len(all_lives):
+            log("[2.1.0/WINDOW] {} of {} lives lie outside the frame range "
+                "[{:.2f}..{:.2f}] s and were not built"
+                .format(len(all_lives) - len(keep), len(all_lives),
+                        t_first, t_last))
+        all_lives = keep
+
     # Index for fast frame-time lookup: uid -> [life_info, ...] sorted by fromT.
     lives_by_uid = {}
     for li in all_lives:
@@ -2595,15 +4776,88 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                              force_standard_r6=force_standard_r6,
                              assets=assets, import_meshes=import_meshes,
                              apply_clothing=apply_classic_clothing,
-                             reproject=clothing_reproject)
+                             reproject=clothing_reproject,
+                             debug_cages=debug_cages,
+                             player_uid=uid, tally=mesh_tally)
         if built is None:
             return None
         built["last_quat"] = {}
+        # [2.1.3/POSERESOLVE] per-armature state for the pose loop:
+        # inverted rest matrices (hoisted out of the per-frame path)
+        # and the last basis emitted per bone, which is what an unkeyed
+        # ancestor is holding when we have to resolve one.
+        built["Rinv"] = {_n: _m.inverted() for _n, _m in built["R"].items()}
+        built["held_basis"] = {}
+        built["n_parent_resolved"] = 0
+        built["n_parent_unresolved"] = 0
+        built["unresolved_bones"] = set()
+        built["resolved_examples"] = []
         built["arm"]["rocorder_user_id"] = str(uid)
         built["arm"]["rocorder_life_idx"] = life_info["life_idx"]
+        # _build_part_object copies rocorder_user_id off the armature, but the
+        # armature only gets it HERE — after build_player has returned. Every
+        # part object in 2.0.1 therefore carried an EMPTY user id: nothing
+        # downstream could tell whose leg it was. Stamp them now.
+        for _o in built["part_objs"]:
+            _o["rocorder_user_id"] = str(uid)
         built["life_info"] = life_info
+        built["key"] = key
+        built["samples"] = {}
         players[key] = built
         # Per-life keyframe counters (one bone-count map per armature).
+        bone_keycount[key] = {nm: 0 for nm in built["R"]}
+        frame_seen[key] = set()
+        part_count_mismatch[key] = []
+        return built
+
+    def ensure_group(uid, gi, g):
+        """[2.1.0/COLLAPSE] Build ONE armature for a whole merge group (all the
+        lives of one player that share a rest frame)."""
+        key = (uid, "g{}".format(gi))
+        if key in players:
+            return players[key]
+        rig = g["rig"]
+        label = _player_label(roster, uid) + g["suffix"]
+        log("---- building player uid={} ({}) as ONE armature for {} lives "
+            "[{}] ----".format(uid, rig.get("name"), len(g["lives"]),
+                               ", ".join(str(li["life_idx"]) for li in g["lives"])))
+        log("  merged rigType={} parts={} (from {} revision-parts) joints={}"
+            .format(rig.get("rigType"), len(rig.get("parts", [])),
+                    sum(len([p for p in (li["rig"].get("parts") or [])
+                             if p.get("name")]) for li in g["lives"]),
+                    len(rig.get("joints", []))))
+        coll = player_coll(uid, None, g["suffix"])
+        built = build_player(rig, label, scale, coll, log,
+                             force_standard_r6=force_standard_r6,
+                             assets=assets, import_meshes=import_meshes,
+                             apply_clothing=apply_classic_clothing,
+                             reproject=clothing_reproject,
+                             debug_cages=debug_cages,
+                             player_uid=uid, tally=mesh_tally)
+        if built is None:
+            return None
+        built["last_quat"] = {}
+        # [2.1.3/POSERESOLVE] per-armature state for the pose loop:
+        # inverted rest matrices (hoisted out of the per-frame path)
+        # and the last basis emitted per bone, which is what an unkeyed
+        # ancestor is holding when we have to resolve one.
+        built["Rinv"] = {_n: _m.inverted() for _n, _m in built["R"].items()}
+        built["held_basis"] = {}
+        built["n_parent_resolved"] = 0
+        built["n_parent_unresolved"] = 0
+        built["unresolved_bones"] = set()
+        built["resolved_examples"] = []
+        built["arm"]["rocorder_user_id"] = str(uid)
+        built["arm"]["rocorder_lives"] = len(g["lives"])
+        for _o in built["part_objs"]:
+            _o["rocorder_user_id"] = str(uid)
+        built["life_info"] = {"rig": rig, "fromT": g["windows"][0][0],
+                              "toT": g["windows"][-1][1],
+                              "n_lives": len(g["lives"]), "label_suffix": g["suffix"]}
+        built["group"] = g
+        built["key"] = key
+        built["samples"] = {}
+        players[key] = built
         bone_keycount[key] = {nm: 0 for nm in built["R"]}
         frame_seen[key] = set()
         part_count_mismatch[key] = []
@@ -2619,18 +4873,45 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
             to_t = li["toT"]
             if li["fromT"] <= t and (to_t is None or t < to_t):
                 return li
-        # If t is past all closed lives but before the start of any current
-        # life: shouldn't normally happen; route to last life as best-effort.
+        # 2.1.0 fix: a frame BEFORE the first life belongs to the first life,
+        # not the last one. Lives start at the moment the recorder first
+        # resolved the character, which is typically a few ms after t=0, so
+        # frame 1 hit this path on every recording and was routed to the
+        # player's FINAL life — MEASURED as a 2.5-unit jump at frame 1 on the
+        # matchmaking session, present in 2.0.1 too.
+        if t < lst[0]["fromT"]:
+            return lst[0]
         return lst[-1]
 
     use_armatures = build_armature and bool(all_lives)
-    if use_armatures:
+    # route: (uid, life_idx) -> (built, column->bone-name list). Under collapse
+    # several lives route into ONE armature with different column maps; under
+    # the 2.0.1 path each life is its own armature and its own `order`.
+    route = {}
+    if use_armatures and collapse_revisions:
+        n_groups = 0
+        for uid, lst in sorted(lives_by_uid.items(), key=lambda kv: str(kv[0])):
+            groups = _merge_lives_for_uid(uid, lst, log)
+            n_groups += len(groups)
+            for gi, g in enumerate(groups):
+                built = ensure_group(uid, gi, g)
+                if built is None:
+                    continue
+                for li in g["lives"]:
+                    route[(uid, li["life_idx"])] = (built, g["colmap"][li["life_idx"]])
+        log("[2.1.0/COLLAPSE] {} lives across {} players collapsed into {} "
+            "armatures".format(len(all_lives), len(lives_by_uid), n_groups))
+    elif use_armatures:
         for li in all_lives:
-            ensure_life(li)
+            built = ensure_life(li)
+            if built is not None:
+                route[(li["uid"], li["life_idx"])] = (built, built["order"])
 
     last_frame = 1
     keyframes = 0
     bone_keys = 0
+    cam_samples = array.array("f") if batch_keyframes else None
+    cam_lens = array.array("f") if batch_keyframes else None
 
     camera_keys = 0
     for t, data, camera in frames:
@@ -2646,11 +4927,9 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
             if camera_last_quat is not None and camera_last_quat.dot(rot) < 0.0:
                 rot = Quaternion((-rot.w, -rot.x, -rot.y, -rot.z))
             camera_last_quat = rot
-            camera_obj.location = loc
-            camera_obj.rotation_quaternion = rot
-            camera_obj.keyframe_insert(data_path="location", frame=frame_num)
-            camera_obj.keyframe_insert(data_path="rotation_quaternion",
-                                       frame=frame_num)
+            fov_rad_ = math.radians(max(1e-3, float(fov)))
+            lens_v = (camera_data.sensor_height
+                      / (2.0 * math.tan(fov_rad_ / 2.0)))
             # FOV: Roblox stores vertical FOV in degrees. Blender's
             # Camera.angle is a derived property (computed from `lens` +
             # sensor size) and is NOT directly animatable — keyframe_insert
@@ -2659,10 +4938,18 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
             # is the actual underlying animatable channel. With
             # sensor_fit=VERTICAL the mapping is exact:
             #     f = sensor_height / (2 * tan(fov / 2))
-            fov_rad = math.radians(max(1e-3, float(fov)))
-            camera_data.lens = (camera_data.sensor_height
-                                / (2.0 * math.tan(fov_rad / 2.0)))
-            camera_data.keyframe_insert(data_path="lens", frame=frame_num)
+            if batch_keyframes:
+                cam_samples.extend((frame_num, loc.x, loc.y, loc.z,
+                                    rot.w, rot.x, rot.y, rot.z))
+                cam_lens.extend((frame_num, lens_v))
+            else:
+                camera_obj.location = loc
+                camera_obj.rotation_quaternion = rot
+                camera_obj.keyframe_insert(data_path="location", frame=frame_num)
+                camera_obj.keyframe_insert(data_path="rotation_quaternion",
+                                           frame=frame_num)
+                camera_data.lens = lens_v
+                camera_data.keyframe_insert(data_path="lens", frame=frame_num)
             camera_keys += 3
 
         for uid, part_list in data.items():
@@ -2671,20 +4958,25 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
             # players, the frame routes to the armature whose [fromT, toT]
             # contains `t`.
             built = None
+            order = None
             li = None
             if use_armatures:
                 li = active_life(uid, t)
                 if li is not None:
-                    built = ensure_life(li)
-            keycount_key = (uid, li["life_idx"]) if li else None
+                    hit = route.get((uid, li["life_idx"]))
+                    if hit is not None:
+                        built, order = hit
+            keycount_key = built["key"] if built is not None else None
 
             if built is not None:
-                order = built["order"]
                 R = built["R"]
                 D = built["D"]
                 parent_of = built["parent_of"]
+                Rinv = built["Rinv"]
+                held_basis = built["held_basis"]
                 last_q = built["last_quat"]
                 arm = built["arm"]
+                samples = built["samples"]
 
                 if len(part_list) != len(order):
                     part_count_mismatch[keycount_key].append(
@@ -2701,13 +4993,39 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                     T = roblox_posquat_to_blender(*vals, scale)
                     pose[name] = T @ D[name].inverted() @ R[name]
 
+                # [2.1.3/POSERESOLVE] `pose` holds only the parts that have a
+                # COLUMN in this frame. Up to 2.1.2 a bone whose parent had no
+                # column took the `else` arm and got a WORLD-space matrix
+                # written into a LOCAL slot — correct only for a bone with no
+                # parent at all. Blender then composed that world value with
+                # the parent's own posed matrix and the part landed at roughly
+                # twice its world offset. MEASURED on uid 6038912592: the
+                # displacement is 8235.05 studs against a body world offset of
+                # 8235.66, and 8358.01 against 8358.63 — i.e. exactly the body
+                # position, applied twice. Resolve the parent instead.
+                eff = None
                 for name, pmat in pose.items():
                     parent = parent_of.get(name)
-                    if parent in pose:
-                        basis = (R[name].inverted() @ R[parent]
-                                 @ pose[parent].inverted() @ pmat)
+                    ppose = pose.get(parent) if parent is not None else None
+                    if ppose is None and parent is not None and parent in R:
+                        if eff is None:
+                            eff = dict(pose)
+                        ppose = _resolve_parent_pose(parent, eff, parent_of,
+                                                     R, Rinv, held_basis)
+                        if ppose is not None:
+                            built["n_parent_resolved"] += 1
+                            _ex = built["resolved_examples"]
+                            if len(_ex) < 8:
+                                _ex.append((frame_num, name, parent))
+                        else:
+                            built["n_parent_unresolved"] += 1
+                            built["unresolved_bones"].add(name)
+                    if ppose is not None:
+                        basis = (Rinv[name] @ R[parent]
+                                 @ ppose.inverted() @ pmat)
                     else:
-                        basis = R[name].inverted() @ pmat
+                        basis = Rinv[name] @ pmat
+                    held_basis[name] = basis
 
                     loc, rot, _ = basis.decompose()
                     prev = last_q.get(name)
@@ -2715,13 +5033,26 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                         rot = Quaternion((-rot.w, -rot.x, -rot.y, -rot.z))
                     last_q[name] = rot
 
-                    pb = arm.pose.bones.get(name)
-                    if pb is None:
-                        continue
-                    pb.location = loc
-                    pb.rotation_quaternion = rot
-                    pb.keyframe_insert(data_path="location", frame=frame_num)
-                    pb.keyframe_insert(data_path="rotation_quaternion", frame=frame_num)
+                    if batch_keyframes:
+                        # [2.1.0/BATCH] accumulate; the f-curves are built once,
+                        # after every frame is known. Eight floats per sample:
+                        # frame, loc xyz, quat wxyz.
+                        a = samples.get(name)
+                        if a is None:
+                            if name not in R:
+                                continue
+                            a = array.array("f")
+                            samples[name] = a
+                        a.extend((frame_num, loc.x, loc.y, loc.z,
+                                  rot.w, rot.x, rot.y, rot.z))
+                    else:
+                        pb = arm.pose.bones.get(name)
+                        if pb is None:
+                            continue
+                        pb.location = loc
+                        pb.rotation_quaternion = rot
+                        pb.keyframe_insert(data_path="location", frame=frame_num)
+                        pb.keyframe_insert(data_path="rotation_quaternion", frame=frame_num)
                     keyframes += 2
                     bone_keys += 1
                     bone_keycount[keycount_key][name] += 1
@@ -2750,31 +5081,64 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                 if prev is not None and prev.dot(rot) < 0.0:
                     rot = Quaternion((-rot.w, -rot.x, -rot.y, -rot.z))
                 fallback_quat[key] = rot
-                obj.location = loc
-                obj.rotation_quaternion = rot
-                obj.keyframe_insert(data_path="location", frame=frame_num)
-                obj.keyframe_insert(data_path="rotation_quaternion", frame=frame_num)
+                if batch_keyframes:
+                    a = fallback_samples.get(key)
+                    if a is None:
+                        a = array.array("f")
+                        fallback_samples[key] = a
+                    a.extend((frame_num, loc.x, loc.y, loc.z,
+                              rot.w, rot.x, rot.y, rot.z))
+                else:
+                    obj.location = loc
+                    obj.rotation_quaternion = rot
+                    obj.keyframe_insert(data_path="location", frame=frame_num)
+                    obj.keyframe_insert(data_path="rotation_quaternion", frame=frame_num)
                 keyframes += 2
 
-    def set_linear(obj):
-        ad = obj.animation_data
-        if not ad or not ad.action:
-            return
-        for fc in _iter_action_fcurves(ad.action):
-            for kp in fc.keyframe_points:
-                kp.interpolation = "LINEAR"
-
-    for built in players.values():
-        set_linear(built["arm"])
-    for obj in fallback_objs.values():
-        set_linear(obj)
-    if camera_obj is not None:
-        set_linear(camera_obj)
-        if camera_data is not None and camera_data.animation_data \
-                and camera_data.animation_data.action:
-            for fc in _iter_action_fcurves(camera_data.animation_data.action):
+    # ---- [2.1.0/BATCH] one bulk write per channel -------------------------
+    t_curves = time.perf_counter()
+    bulk_keys = 0
+    if batch_keyframes:
+        for built in players.values():
+            k, nb = _write_bone_samples(built["arm"], built["samples"], log)
+            bulk_keys += k
+            # [2.1.1/KEYCLAMP] Distil each bone's sample frames into intervals
+            # BEFORE the accumulator is freed. The visibility pass runs much
+            # later and needs to know which frames actually carry data; keeping
+            # a few intervals per bone costs nothing next to the arrays.
+            if clamp_visibility:
+                built["keyed_iv"] = {nm: _keyed_frame_intervals(arr)
+                                     for nm, arr in built["samples"].items()}
+            built["samples"] = {}          # free the accumulator
+        for key, obj in fallback_objs.items():
+            bulk_keys += _write_object_samples(obj, fallback_samples.get(key,
+                                                                        array.array("f")), log)
+        if camera_obj is not None and cam_samples:
+            bulk_keys += _write_object_samples(camera_obj, cam_samples, log,
+                                               data_holder=camera_data,
+                                               lens_arr=cam_lens)
+        log("[2.1.0/BATCH] wrote {} keys via keyframe_points.add + foreach_set "
+            "in {:.2f} s".format(bulk_keys, time.perf_counter() - t_curves))
+    else:
+        def set_linear(obj):
+            ad = obj.animation_data
+            if not ad or not ad.action:
+                return
+            for fc in _iter_action_fcurves(ad.action):
                 for kp in fc.keyframe_points:
                     kp.interpolation = "LINEAR"
+
+        for built in players.values():
+            set_linear(built["arm"])
+        for obj in fallback_objs.values():
+            set_linear(obj)
+        if camera_obj is not None:
+            set_linear(camera_obj)
+            if camera_data is not None and camera_data.animation_data \
+                    and camera_data.animation_data.action:
+                for fc in _iter_action_fcurves(camera_data.animation_data.action):
+                    for kp in fc.keyframe_points:
+                        kp.interpolation = "LINEAR"
 
     scene.frame_start = 1
     scene.frame_end = last_frame
@@ -2790,6 +5154,8 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
     # with no partSpans fall back to the whole-life window (so multi-life
     # players still hide correctly; single-life parts stay always-visible).
     vis_part_keyed = 0
+    vis_clamped = 0      # objects whose declared span was WIDER than their data
+    vis_unsampled = 0    # part objects whose bone has no samples at all
     for (uid, life_idx), built in players.items():
         li = built.get("life_info")
         rig = (li.get("rig") if li else None) or {}
@@ -2809,6 +5175,17 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                 if nm is not None and j < len(part_spans):
                     spans_by_name[nm] = part_spans[j]
 
+        # [2.1.1/KEYCLAMP] Frame intervals each bone actually has samples for.
+        # Read from `built["samples"]`, i.e. the same arrays that became the
+        # f-curves — the artifact, not the rig's declaration.
+        keyed_by_bone = built.get("keyed_iv") if clamp_visibility else None
+        if keyed_by_bone is None:
+            keyed_by_bone = {}
+            # Non-batch path: the samples were written straight to f-curves and
+            # never accumulated, so read the coverage back off the ARTIFACT.
+            if clamp_visibility:
+                keyed_by_bone = _bone_keyed_intervals_from_action(built["arm"])
+
         for obj in built["part_objs"]:
             name = obj.get("rocorder_part_name")
             if part_spans is not None and name in spans_by_name:
@@ -2816,18 +5193,49 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                 windows = [(s[0], (s[1] if len(s) > 1 else None)) for s in raw]
             else:
                 windows = [(fromT, toT)]  # backward compat: whole-life window
+            keyed = None
+            if clamp_visibility:
+                bone = obj.get("rocorder_bone") or name
+                keyed = keyed_by_bone.get(bone)
+                if keyed is None:
+                    # No samples for this bone at all. DO NOT silently hide it —
+                    # that would be a second guess on top of a missing input.
+                    # Count it and say so at the end of the pass.
+                    vis_unsampled += 1
             had_anim = bool(obj.animation_data and obj.animation_data.action)
-            _keyframe_visibility(obj, windows, fps, last_frame)
+            _keyframe_visibility(obj, windows, fps, last_frame, keyed=keyed)
             now_anim = bool(obj.animation_data and obj.animation_data.action)
             if now_anim and not had_anim:
                 vis_part_keyed += 1
+            if keyed is not None:
+                _decl = _windows_to_frame_intervals(windows, fps)
+                if _intersect_frame_intervals(_decl, keyed) != _decl:
+                    vis_clamped += 1
 
         # Armature object: hide its skeleton outside the life window so a dead
         # life's bones don't clutter the viewport (render ignores bare rigs).
-        if n_lives > 1:
-            _keyframe_visibility(built["arm"], [(fromT, toT)], fps, last_frame)
+        # [2.1.0/COLLAPSE] For a collapsed entity the windows are every life it
+        # holds, so the rig is hidden between lives — this is the Blender end of
+        # the user's "no interpolation across a presence gap" rule: an entity
+        # that is gone from t=10 to t=40 is HIDDEN there, not tweened across it.
+        g = built.get("group")
+        arm_keyed = None
+        if clamp_visibility and keyed_by_bone:
+            arm_keyed = _merge_frame_intervals(
+                [iv for ivs in keyed_by_bone.values() for iv in ivs])
+        if g is not None:
+            _keyframe_visibility(built["arm"], list(g["windows"]), fps,
+                                 last_frame, keyed=arm_keyed)
+        elif n_lives > 1:
+            _keyframe_visibility(built["arm"], [(fromT, toT)], fps, last_frame,
+                                 keyed=arm_keyed)
 
     log("visibility: {} part objects got lifetime keyframes".format(vis_part_keyed))
+    if clamp_visibility:
+        log("[2.1.1/KEYCLAMP] {} object(s) had a declared presence span WIDER "
+            "than their actual samples and were clamped to the data; {} part "
+            "object(s) have no samples at all and were left un-clamped"
+            .format(vis_clamped, vis_unsampled))
 
     # ============ END-OF-IMPORT DIAGNOSTICS ============
     log("")
@@ -2863,6 +5271,25 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
             if len(gaps) > 20:
                 log("    ... and {} more gaps".format(len(gaps) - 20))
 
+        # [2.1.3/POSERESOLVE] how often a bone's parent had no column in the
+        # frame. Before 2.1.3 every one of these took the world-space `else`
+        # arm and displaced the bone by the body's own world offset; they are
+        # counted now so the number is visible instead of inferred.
+        nres = built.get("n_parent_resolved", 0)
+        nunres = built.get("n_parent_unresolved", 0)
+        if nres or nunres:
+            log("  [POSERESOLVE] {} bone-frame(s) composed against a RESOLVED "
+                "parent (parent had no column in that frame)".format(nres))
+            for _f, _b, _p in built.get("resolved_examples", ()):
+                log("      frame {}: bone {} <- parent {} (no column)".format(
+                    _f, _b, _p))
+        if nunres:
+            log("  *** [POSERESOLVE] {} bone-frame(s) could NOT resolve a "
+                "parent and fell back to the world basis — these are the "
+                "2.1.2 defect and they are WRONG: {}".format(
+                    nunres, ", ".join(sorted(built.get("unresolved_bones",
+                                                       ()))[:10])))
+
         mis = part_count_mismatch[key]
         if mis:
             log("  note: {} frames had fewer parts than the final count "
@@ -2885,11 +5312,17 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
     if assets is not None:
         log("")
         log("assets: {} geom.json + {} rgba (engine-extracted), {} bare-local, "
-            "{} downloaded, {} cache hits, {} fails ({} auth/401)".format(
+            "{} downloaded, {} cache hits, {} fails ({} auth/401), "
+            "{} gzip-unwrapped, {} gzip-BAD".format(
                 assets.stats["geom_hits"], assets.stats["rgba_hits"],
                 assets.stats["local_hits"], assets.stats["downloads"],
                 assets.stats["cache_hits"], assets.stats["fails"],
-                assets.stats["auth_fails"]))
+                assets.stats["auth_fails"],
+                assets.stats["gzip_unwrapped"], assets.stats["gzip_bad"]))
+        if assets.stats["gzip_bad"] > 0:
+            log("  *** {} asset(s) are gzip on disk and would NOT "
+                "decompress - those textures/meshes did NOT load."
+                .format(assets.stats["gzip_bad"]))
         if assets.stats["auth_fails"] > 0:
             cookie_hint = True
             log("  *** {} assets returned 401 and weren't found locally.".format(
@@ -2899,25 +5332,71 @@ def import_replay(context, filepath, scale, set_fps, build_armature,
                 "next to the .rec. The executor downloads them with a real "
                 "session, which Blender can't do anonymously.")
 
+    # ------------------------------------------------------ [2.1.4/MESHFALLBACK]
+    # THE HEADLINE. Printed BEFORE `totals:` because it is the one number that
+    # changes what this file may be called. A reader who stops here has still
+    # been told that the geometry was substituted.
+    _mf = mesh_tally.summary()
     log("")
-    log("totals: armatures={} fallback_objs={} cameras={} frames={} "
-        "keyframes={} bone_keys={} camera_keys={}".format(
-            len(players), len(fallback_objs), camera_obj and 1 or 0,
+    log("=" * 76)
+    log(mesh_tally.headline())
+    if mesh_tally.count:
+        log("  reasons:")
+        for _k, _v in _mf["by_reason"].items():
+            log("    {:20s} {}".format(_k, _v))
+        log("  worst part names: {}".format(", ".join(
+            "{}x{}".format(_v, _k) for _k, _v in _mf["by_part_name"].items())))
+        log("  {} distinct mesh asset ids produced no geometry".format(
+            _mf["distinct_mesh_ids_lost"]))
+        log("  every substituted object carries obj['rocorder_mesh_fallback'] "
+            "= the reason, so the SAVED .blend admits this without the log.")
+        if _mf["by_reason"].get("auth_401") or _mf["by_reason"].get("saved_error_page"):
+            log("  THIS IS A CREDENTIAL CONSTRAINT, NOT A BUG: Roblox refuses "
+                "these assets to an anonymous fetch. Enable 'Download Assets' "
+                "in the recorder (Settings tab) and re-record — the executor "
+                "downloads with a real session — or supply .ROBLOSECURITY.")
+    log("=" * 76)
+
+    # Stamp the SCENE so the count survives into the .blend itself. An audit of
+    # the artifact months later reads this; it does not have to find the log.
+    try:
+        scene["rocorder_mesh_fallbacks"] = mesh_tally.count
+        scene["rocorder_meshparts_total"] = mesh_tally.meshpart_total
+        scene["rocorder_mesh_fallback_reasons"] = json.dumps(_mf["by_reason"])
+        scene["rocorder_mesh_fallback_headline"] = mesh_tally.headline()
+        scene["rocorder_import_meshes"] = bool(import_meshes)
+        scene["rocorder_importer_version"] = ROCORDER_VERSION
+    except Exception as _e:                       # never fail an import for this
+        log("could not stamp mesh-fallback scene properties: {}".format(_e))
+
+    log("")
+    log("totals: armatures={} fallback_objs(no-rig)={} mesh_fallback_parts={} "
+        "cameras={} frames={} keyframes={} bone_keys={} camera_keys={}".format(
+            len(players), len(fallback_objs), mesh_tally.count,
+            camera_obj and 1 or 0,
             len(frames), keyframes + camera_keys, bone_keys, camera_keys))
     log("=" * 76)
     flush_log()
-    if cookie_hint:
+    # [2.1.4/MESHFALLBACK] the operator's one-line result. Substituted geometry
+    # OUTRANKS the 401 hint, because 401s are a cause and the substitution is
+    # the consequence the user can see on screen.
+    if mesh_tally.count:
+        report({"WARNING"}, "ROCORDER: {} — see the .import.log.".format(
+            mesh_tally.headline()))
+    elif cookie_hint:
         report({"WARNING"},
                "ROCORDER: {} assets couldn't be fetched (401). Enable "
                "'Download Assets' in the recorder and keep the ROCORDER/assets "
                "folder next to the .rec. See the .import.log.".format(
                    assets.stats["auth_fails"]))
     elif log_path:
-        report({"INFO"}, "ROCORDER imported. Debug log: {}".format(log_path))
+        report({"INFO"}, "ROCORDER imported ({}). Debug log: {}".format(
+            mesh_tally.headline(), log_path))
     else:
         report({"INFO"},
-               "ROCORDER: {} armatures, {} frames, {} keyframes".format(
-                   len(players), len(frames), keyframes))
+               "ROCORDER: {} armatures, {} frames, {} keyframes ({})".format(
+                   len(players), len(frames), keyframes,
+                   mesh_tally.headline()))
     return {"FINISHED"}
 
 
@@ -2964,7 +5443,14 @@ class IMPORT_OT_rocorder(Operator, ImportHelper):
                     "CDN and build proper geometry instead of colored boxes. "
                     "Covers body MeshParts, accessories, hats, and held tools. "
                     "Assets are cached on disk so re-imports are instant. "
-                    "Anything that can't be fetched falls back to a box",
+                    "ANYTHING THAT CAN'T BE FETCHED BECOMES AN 8-VERTEX BOX — "
+                    "Roblox refuses modern assets to an anonymous download, and "
+                    "on a real 60-character Rivals window that was 117 of 1,156 "
+                    "MeshParts (29 heads, 32 held items). The import log's "
+                    "headline and the result message both say how many and why, "
+                    "and each substituted object carries a "
+                    "'rocorder_mesh_fallback' property. The fix is 'Download "
+                    "Assets' in the recorder, not a cookie",
         default=True,
     )
     roblosecurity: StringProperty(
@@ -3009,6 +5495,16 @@ class IMPORT_OT_rocorder(Operator, ImportHelper):
                     "while diagnosing rig issues",
         default=True,
     )
+    debug_cages: BoolProperty(
+        name="Debug: import wrap cages",
+        description="For layered clothing, also import the raw wrap data as "
+                    "meshes in a DEBUG collection: the body's WrapTarget cage, "
+                    "each garment's aligned reference (inner) cage, and the "
+                    "deformed cage (reference verts moved to their matched body "
+                    "positions). Lets you SEE how the reference pose sits "
+                    "against the body when diagnosing garment fit",
+        default=False,
+    )
 
     def execute(self, context):
         return import_replay(
@@ -3019,6 +5515,7 @@ class IMPORT_OT_rocorder(Operator, ImportHelper):
             self.debug, self.report,
             apply_classic_clothing=self.apply_classic_clothing,
             clothing_reproject=self.clothing_reproject,
+            debug_cages=self.debug_cages,
         )
 
 

@@ -32,3 +32,6 @@ player/
 # Scratch / temp image dumps
 scratch_*.png
 *.rgba
+
+# Release build artifacts
+ROCORDER-*.zip

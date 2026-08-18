@@ -65,19 +65,44 @@ internal mechanics — the commit body is the place for mechanics.
 
 ## File format notes (for sanity-checking diffs)
 
-- `.rec` format identifier: `ROCORDER/3`. If you change the line grammar or
-  remove a field, that's a **major** bump.
-- Rig JSON format identifier: `ROCORDER-RIG/3` (per-player `revisions[]`).
-  Importer also reads the legacy `ROCORDER-RIG/2` (flat parts/joints) as a
-  single-life record. Same rule for changes.
-- Adding a new field to either is **minor**, backward-compatible.
+**Current as of 2.0.0-alpha (2026-08-14). These identifiers moved; the text
+below used to say `/3` and was the marker a `/4` diff had to update.**
+
+- `.rec` format identifier: **`ROCORDER/4`** (module constant `REC_FORMAT`).
+  If you change the line grammar or remove a field, that's a **major** bump.
+  Frame lines start with `F`, not `t=`; in-band records start with `#`.
+- Rig JSON format identifier: **`ROCORDER-RIG/4`** (`RIG_FORMAT`) — per-player
+  `revisions[]`, each carrying its own `rev` id, and joints keyed on
+  `part0Slot` / `part1Slot` rather than `Instance.Name`.
+- Meta identifier: **`ROCORDER-META/2`** (`META_FORMAT`) — written at Start
+  with `complete:false`, rewritten at Stop.
+- Never hardcode a format string; use the three module constants.
+- Adding a new field to any of them is **minor**, backward-compatible.
+- The Blender add-on deliberately still reads **`ROCORDER/3` only** and refuses
+  `/4` loudly. Convert with
+  `RO3D/RO3D Bundle/evidence/replay/recorder_v2/v4_to_v3.py`. Updating the
+  add-on natively is an open item, not an oversight.
+- Full rationale and every measurement:
+  `RO3D/RO3D Bundle/evidence/replay/RECORDER_V2.md`.
 
 ## Style / behavior reminders
 
 - Imports prefer the standard rigid-skinning model (vertex-group weight 1.0
   per part, single Armature modifier). Do not reintroduce Child Of
   constraints — they were the source of the bone-popping bug.
-- Recorder must guarantee uniform complete frames per player per tick.
-  Never emit a partial entry; hold last value.
+- ⚠️ **REVERSED IN 2.0.0-alpha — do not "restore" it.** This used to read
+  *"Recorder must guarantee uniform complete frames per player per tick. Never
+  emit a partial entry; hold last value."* That rule is what produced the
+  defect `/4` exists to fix: a destroyed part kept emitting its last pose
+  forever (2,080 `LOST (using cache)` events in one Rivals session) and a
+  shorter row silently shifted every column after it. **The rule now is: a
+  frame is self-describing. Emit a presence bitmap over the revision's slot
+  table and clear the bit for a part that is gone. Never hold a last value for
+  a part that no longer exists, and never change a row's width to signal
+  anything.** Slot indices are keyed on the live `Instance` reference and are
+  append-only within a revision.
+- Frames are one per REAL sample. `TICK_RATE` is a sampling ceiling, not a
+  delivery promise; skipped tick slots are carried as `*<k>`, never as padded
+  duplicate frames. `achievedHz` must always be on disk next to the request.
 - `_flush` / `_flushDebug` retain their buffer on `appendfile` failure.
   Don't revert that.

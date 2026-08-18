@@ -5,14 +5,589 @@
 -- Single-source-of-truth settings live on disk in ROCORDER/settings.json so
 -- they survive reloads.
 --
--- File format identifiers (unchanged from 1.0):
---   .rec       ROCORDER/3      — line 1 JSON header, then
---                                 t=<sec>;<uid>:p0|p1|...;<uid>:...
---                                 each pK = px,py,pz,qx,qy,qz,qw (positional)
---   .rig.json  ROCORDER-RIG/2  — per-player rig (parts ordered + Motor6D C0/C1)
+-- File format identifiers — ROCORDER/4 (BREAKING, 2.0.0-alpha):
+--   .rec       ROCORDER/4      — line 1 JSON header, then one tagged line each:
+--       F<t>[*<k>][!];<ent>;<ent>;...[;cam:px,py,pz,qx,qy,qz,qw,fov]
+--         <t>    seconds since Start, on the SAMPLE clock (see G15 below)
+--         *<k>   this sample stands for k consecutive tick slots (k>1 only)
+--         !      KEYFRAME FLAG. Every entity on this line is written in FULL —
+--                presence bitmap only, no `unchanged` elision — so a decoder
+--                may BEGIN here with no carry-forward state. Written every
+--                KEYFRAME_SEC seconds (default 5), on the first frame of a
+--                file, on any revision roll, whenever ELIDE_UNCHANGED is off,
+--                and on EVERY frame of an Instant-Replay clip. The flag binds
+--                to the TIME TOKEN, after `*<k>` if that is present:
+--                `F12.3456!`, `F12.3456*3!`.  A decoder that does not care
+--                about random access may strip a trailing `!` and is then
+--                reading exactly what it read before this token existed.
+--                DOCUMENTED IN 2.4.0. The recorder has written it since
+--                2.0.0-alpha and NO GRAMMAR EVER MENTIONED IT — MEASURED on
+--                the first live recording, 1,628 frames: 1,612 plain,
+--                11 `F…!`, 5 `F…*k` (1612+11+5 = 1628, re-derived by
+--                tools/verify_rec_grammar.py). An independent decoder written
+--                strictly from the block you are reading died on the FIRST
+--                FRAME LINE, `F0.0122!`, which in that file is LINE 17 —
+--                lines 2-16 are the opening `#E`/`#P`/`#J` records.
+--                !! CORRECTED 2026-08-17: this block said "LINE 2" until a
+--                Python parser driven by this very block was pointed at the
+--                artifact and reported 17. The token was right and the line
+--                number was decoration — inside the paragraph documenting a
+--                documentation defect.
+--                It is deliberately NOT in `requiredFeatures`: a reader that
+--                ignores it decodes every frame correctly (it merely loses the
+--                seek hint), which is this file's own test for constitutive vs
+--                additive, and putting it there would make every 2.0–2.3 file
+--                retroactively under-declared.
+--         <ent>  <uid>~<rev>~<presence>~<unchanged>:<pose>|<pose>|...
+--                  rev        revision (life) counter for this uid, 0-based
+--                  presence   base64url bitmap over the revision's slot table;
+--                             EMPTY means "every declared slot is present"
+--                  unchanged  base64url bitmap, same slot space; a set bit
+--                             means "same pose as my previous emitted frame,
+--                             pose omitted"; EMPTY means "nothing elided"
+--                  poses      slot order, for slots present AND not unchanged
+--                  each pose = px,py,pz,qx,qy,qz,qw
+--       #E <json>  entity/revision opened   {u,r,t,k,rt,n,d,src}
+--       #P <json>  part-slot declarations   {u,r,t,f,p:[partInfo,...]}
+--       #J <json>  joint graph for (u,r)    {u,r,t,j:[{n,p0s,p1s,p0,p1,c0,c1}]}
+--       #C <json>  revision closed          {u,r,t}
+--       #H <json>  health counters, every HEALTH_INTERVAL seconds
+--       #M <json>  end-of-recording record  (mirrors .meta.json)
+--     ANNOTATION records (2.3.0) — additive, listed in header.annotations,
+--     NEVER in header.requiredFeatures, because a reader that skips them
+--     decodes exactly what it decoded before they existed:
+--       #R <json>  presence transition      {u,r,t,i,d,w}
+--                    i  true = entered capture scope, false = left it
+--                    d  distance in studs from the capture origin at the
+--                       transition (nil when the reason is not distance)
+--                    w  why: "radius" | "budget" | "filter" | "gone" | "seed"
+--       #O <json>  seat occupancy change    {u,r,t,p,s,i}
+--                    u  the VEHICLE's uid,  p  the occupant's uid (a UserId,
+--                    or nil for a non-player Humanoid), s the seat's slot,
+--                    i  true = sat down, false = got up
+--     A later #P for the same (u,r,s) SUPERSEDES the earlier one.
+--     Every line is append-only and the stream is PREFIX-VALID: truncate it
+--     anywhere (crash, alt-F4) and it is still a shorter valid recording that
+--     rec_recover.py can turn back into .rig.json + .meta.json.
+--
+--   TWO CLASSES OF IN-BAND RECORD, and the distinction is load-bearing:
+--     CONSTITUTIVE  #E #P #J #C — a frame CANNOT be decoded without them.
+--                   Adding one of these is a FORMAT BUMP.
+--     ANNOTATION    #H #M #R #O — diagnostic. A reader that drops them still
+--                   decodes every frame correctly; it simply knows less about
+--                   WHY an entity is absent. Adding one of these is additive,
+--                   is declared in header.annotations, and is NOT a bump.
+--     `#R` is the honest carrier for the radius rule: an entity that leaves
+--     the capture radius stops emitting columns, and WITHOUT `#R` a reader has
+--     to INFER the gap by diffing which uids appear per frame. Inference is
+--     what this project keeps getting wrong, so the gap is now stated.
+--   .rig.json  ROCORDER-RIG/4  — per-life revisions; joints carry part0Slot /
+--                                 part1Slot (Instance.Name is display only)
+--   .meta.json ROCORDER-META/2 — written at START (complete=false) and
+--                                 rewritten at STOP (complete=true)
 --   .debug.log diagnostic events (toggle via Settings > Capture > Debug)
+--
+-- WHY /4 IS A BREAKING BUMP (all MEASURED on the 863.8 MB Rivals session):
+--   * ROCORDER/3 columns were POSITIONAL with no per-column identity; 61 of 67
+--     uids changed their column count mid-stream with no in-band marker.
+--     /4 keys every column on (uid, rev, slot) and declares the mapping in the
+--     stream itself.  Bitmap cost: +0.364 B/part/frame (+0.60%).  An explicit
+--     id column would have cost +2.618 B/part/frame (+4.34%) — 7.19x more.
+--   * 36.028% of /3 frames were byte-identical padding written by the catchup
+--     loop.  /4 writes one frame per real sample and carries *<k>.
+--   * frame t was slot time while every lifetime was real time (G15).  /4 puts
+--     both on the sample clock and logs the skew it used to hide.
+-- A /3 reader MUST refuse a /4 file: the `format` string changed AND frame
+-- lines now start with `F` instead of `t=`, so a /3 scanner finds zero frames.
+--
+-- ===========================================================================
+-- 2.2.0-alpha — REVISION IDENTITY FIX (D-A / D-B / D2). READ THIS BEFORE
+-- TOUCHING THE VIEWMODEL LIFECYCLE.
+--
+-- The FIRST EVER live ROCORDER/4 recording, 2026-08-16, was 95% undecodable:
+-- 61 of 1628 frames. One root cause, two reported symptoms, and it is the
+-- defect REPLAY_STATUS.md 3.4 predicted from source and called "unobserved".
+-- It is observed now.
+--
+--   WHAT HAPPENED, from the artifacts, not from the run's own record:
+--     .debug.log  t=0.111  viewmodel detected at
+--                          Players.ArtemChig228…Misc.ViewModelRoot (8 parts)
+--                 t=2.062  "appears STATIC after 60 ticks … Adding to
+--                          rejection list" -> self.tracked[VIEWMODEL_UID]=nil
+--                 t=2.128  viewmodel detected at
+--                          Workspace.ViewModels.FirstPerson (27 parts),
+--                          logged as "life 1 started" A SECOND TIME
+--     .rec line 14  #E {"u":-1,"r":0,…,"src":"Players …ViewModelRoot"}
+--         line 15   #P {"u":-1,"r":0,"f":0, 8 parts}
+--         line 78   #E {"u":-1,"r":0,…,"src":"Workspace .ViewModels.FirstPerson"}
+--         line 79   #P {"u":-1,"r":0,"f":0, 27 parts}     <- NO #C BETWEEN THEM
+--         line 81   F2.0967;…;-1~0~~____Bw:                <- 27 unchanged bits,
+--                                                             ZERO poses
+--
+--   D-B  slots 5/6/7 changed MEANING inside revision 0:
+--          5 LeftArmWrapped  -> Camera
+--          6 RightArmWrapped -> MeshPart
+--          7 Camera          -> MeshPart_2
+--        "A later #P for the same (u,r,s) SUPERSEDES the earlier one" is a
+--        rule for GROWING a slot table, not for redefining one. Slot identity
+--        is the entire point of /4 and it did not hold.
+--   D-A  the same #P grew the table 8 -> 27 under the same key, and the next
+--        frame marked all 27 unchanged. Slots 8..26 had never been given a
+--        pose, so the reference decoder refused — correctly — and stopped.
+--        A CLEANLY STOPPED RECORDING WAS LESS USABLE THAN A CRASHED ONE.
+--
+--   WHY ONE CAUSE: `entry.rev` lived only on the entry, and TWO paths deleted
+--   the entry outright (`self.tracked[VIEWMODEL_UID] = nil`): the self-heal
+--   when the Model is gone, and the static-template rejection. The rebuild
+--   then hardcoded `rev = 0`. Player entries were never affected because a
+--   player entry is never deleted — this was always viewmodel-only, and the
+--   viewmodel is the one entity whose entry is destroyed in normal operation.
+--
+--   THE FIX, in two independent layers (deliberately — one repairs identity,
+--   the other makes the malformed BYTES unreachable even if identity ever
+--   breaks again):
+--     1. Tracker.revLedger[uid]  — the next revision id a uid may open.
+--        Survives entry destruction. `Tracker:_retireEntry` is now the ONLY
+--        sanctioned way an entry leaves `self.tracked`; it queues the `#C`
+--        on Tracker.pendingClose (which also survives the entry) and burns
+--        the id. A (uid, rev) pair is therefore used exactly once per file
+--        and a slot table is immutable within it.
+--     2. entry.emitted[slot]  — true once a pose for that slot has actually
+--        been written into a frame. `changed` is now derived from it, so an
+--        `unchanged` bit CANNOT be set for a slot the reader has never been
+--        given. Before this, correctness rested entirely on
+--        Session:writeFrame's `entSeen[uid] ~= e.rev` forcing a full row —
+--        i.e. on the revision counter having advanced. Layer 2 removes that
+--        coupling; layer 1 removes the reason it failed.
+--
+--   PROVEN OFFLINE (see evidence/replay/CAPTURE_LAYER.md 2):
+--     * recorder_v2/rec_repair.py re-encodes the SAME 11.8 MB artifact under
+--       these rules: 1628/1628 frames decode, was 61/1628. This is a PYTHON
+--       re-encoder written to the same rules — it proves the RULES, not this
+--       file's Luau.
+--     * recorder_v2/verify_capture_layer.py ARM 7 (REVID) drives the REAL
+--       patched functions — Tracker.new / _openRev / _retireEntry /
+--       drainDeclarations / _entityRecord, all extracted from THIS FILE BY
+--       TEXT at run time — in a real Luau VM through the exact
+--       t=0.111 / 2.062 / 2.128 lifecycle, and audits the stream it produces
+--       the way a decoder would. 20 arms. Its ARM 0 (STATIC) also checks, in
+--       the source text, that `_retireEntry` and `reset` remain the ONLY two
+--       paths out of `self.tracked`, because that sentence is what the whole
+--       fix rests on and no runtime probe can see it.
+--   NOT PROVEN: anything about runtime cost in a live client.
+--
+--   CORRECTED 2026-08-16. Between 2.2.0 and 2.3.1 this block cited a
+--   `recorder_v2/verify_rev_identity` script as the Luau-VM proof. THAT FILE
+--   NEVER EXISTED — and it is deliberately named here without its extension,
+--   because the reference gate below would otherwise fail on this very
+--   sentence. A gate you can silence with an exemption flag is a gate this
+--   project would eventually silence, so there is no exemption flag.
+--   The gate could not see the original claim, because a marker index
+--   only checks `[ver/NAME]` tokens — so a header whose markers were all green
+--   was still citing a nonexistent artifact as evidence. Both halves are now
+--   closed: the proof above is real and runs, and
+--   evidence/replay/tools/verify_marker_index.py now ALSO fails when the
+--   header names a file that is not on disk.
+-- ===========================================================================
+--
+-- ===========================================================================
+-- 2.3.0-alpha — RADIUS-SCOPED SUBJECT CAPTURE.
+--
+-- Still ROCORDER/4. The frame grammar and every CONSTITUTIVE record are
+-- byte-for-byte unchanged, so every existing /4 consumer (mvp/hub/
+-- rec_window.py, recorder_v2/v4codec.py, validate_live.py, rec_recover.py,
+-- v4_to_v3.py) reads a 2.3 file without a change. What is new is WHAT gets
+-- into the stream:
+--   * a discovery layer over `workspace` that finds subjects by what MAKES
+--     them a subject (a Humanoid, a Bone, a VehicleSeat, a moving assembly),
+--     never by tree position. Until 2.2.0 the tracker had exactly two entity
+--     sources — `Players:GetPlayers()` and one viewmodel Model — and
+--     `workspace:GetDescendants` appeared ZERO times in the whole file, so an
+--     NPC, a vehicle or a moving platform was structurally invisible.
+--   * a capture RADIUS with hysteresis, so a recording is bounded by what a
+--     shot can actually contain instead of by the whole map.
+--   * `header.capturePolicy` and `header.streaming`, so a reader always knows
+--     which policy produced the file it is holding, and whether the client
+--     could even see the whole world when it was made.
+--   * `#R` and `#O` annotation records, so a presence gap and a seat change
+--     are STATED rather than inferred.
+--
+-- ---------------------------------------------------------------------------
+-- HONESTY NOTE. READ IT; IT IS THE POINT OF THE INDEX BELOW.
+--
+-- This header has now shipped a false version claim TWICE.
+--   * 2.1.0-alpha described the discovery layer, the radius and the two new
+--     header blocks while NONE of it existed. `workspace:GetDescendants`
+--     appeared zero times in 8,583 lines; the only live "radius" tokens were
+--     comments and one UICorner.
+--   * 2.2.0-alpha then wrote an honesty note condemning 2.1.0 for exactly
+--     that — and repeated it. Its `IMPLEMENTED-IN-2.2.0` index listed seven
+--     markers; MEASURED by grep on the shipped file, every one of the seven
+--     appeared EXACTLY ONCE, in the index itself, and nowhere in the code.
+--     REVID and EMITTED were real work (the D-A/D-B fix landed); DISCOVER,
+--     RADIUS, VEHICLE, STREAM and POLICY were prose. A run was interrupted
+--     between the documentation and the implementation, which EXPLAINS it and
+--     does not excuse the file shipping that way.
+--
+--   * 2.3.0-alpha got the markers right — all seven sit on real code, MEASURED
+--     — and then failed the SAME WAY one level up: its "PROVEN OFFLINE" block
+--     cited a `recorder_v2/verify_rev_identity` script, which did not exist,
+--     and pointed three times at `CAPTURE_LAYER.md`, which did not exist
+--     either. (Extension omitted deliberately — see the 2.2.0 block.)
+--     A green marker gate is not a green header. That is why the gate now
+--     checks file references too (2.3.1).
+--
+-- The index below is therefore a CHECKABLE CLAIM, not a summary. Every marker
+-- must appear at least twice: once here, once at the code that implements it.
+-- `evidence/replay/tools/verify_marker_index.py` fails if any marker appears
+-- only in this block, AND fails if this header names a repo file that is not
+-- on disk. That check runs as part of the recorder gate. If you add a claim to
+-- this header, add the marker to the code and make sure anything you cite
+-- exists — or the gate fails and you will find out in seconds rather than in a
+-- live recording.
+-- ---------------------------------------------------------------------------
+--
+-- IMPLEMENTED-IN index (grep each marker; the version says when it landed).
+--
+-- ⚠ 2.4.0 STRENGTHENED WHAT THIS INDEX PROVES, because the previous form was
+-- provably weaker than the sentence above it claims. MEASURED: in the shipping
+-- 2.3.2 file, all 7 markers, at all 34 occurrences, sat on COMMENT lines — not
+-- one marker token was on a line of code — and the gate, which tested only
+-- `line number > header_end`, printed "N marker(s) present at real code" and
+-- exited 0. A synthetic marker whose entire implementation was one comment line
+-- passed it. The features were real; the gate was not what proved it.
+--
+-- So each entry now carries a machine-readable `symbols:` line, and
+-- `evidence/replay/tools/verify_marker_index.py` resolves every one of those
+-- identifiers against COMMENT-STRIPPED source. A marker with no `symbols:`
+-- line fails, so the check cannot be dodged by omitting it, and a symbol that
+-- exists only in prose fails, so this block cannot describe code that is not
+-- there. That is the fourth attempt at making this header honest and it is the
+-- first one where the claim and the check are the same shape.
+--
+--   [2.2.0/REVID]     Tracker.revLedger / _openRev / _retireEntry / pendingClose
+--       symbols: revLedger, _openRev, _retireEntry, pendingClose
+--   [2.2.0/EMITTED]   entry.emitted + Tracker:_entityRecord `changed`
+--       symbols: emitted, _entityRecord
+--   [2.3.0/DISCOVER]  Subjects.scan — the workspace:GetDescendants pass;
+--                     Tracker:discoverTick / applyDiscovery / ensureSubject
+--       symbols: Subjects.scan, workspace:GetDescendants, discoverTick,
+--                applyDiscovery, ensureSubject
+--   [2.3.0/RADIUS]    Tracker:_radiusVerdict / _setScope + CAPTURE_RADIUS /
+--                     RADIUS_HYSTERESIS + the capture origin in :snapshot
+--       symbols: _radiusVerdict, _setScope, CAPTURE_RADIUS, RADIUS_HYSTERESIS,
+--                inScope
+--   [2.3.0/VEHICLE]   Subjects.classify -> "vehicle"; _assemblyParts;
+--                     Tracker:_seatWatch (the sat-in-a-vehicle decision)
+--       symbols: Subjects.classify, _assemblyParts, _seatWatch,
+--                GetConnectedParts
+--   [2.3.0/STREAM]    _streamingReport + header.streaming + meta.streaming
+--       symbols: _streamingReport, StreamingEnabled
+--   [2.3.0/POLICY]    _capturePolicy + header.capturePolicy + meta
+--       symbols: _capturePolicy, capturePolicy
+--   [2.4.0/SCANRADIUS] _captureOrigin / _anchorPos + the distance gate inside
+--                     Subjects.scan; Tracker:snapshot's origin
+--       symbols: _captureOrigin, _anchorPos, scanRadius, outOfRadius,
+--                originMode
+--   [2.4.0/NEARFIRST] Subjects.rank + Tracker:applyDiscovery
+--       symbols: Subjects.rank, cappedNearestStuds, subjectsDeferred,
+--                admittedFarthestStuds
+--   [2.4.1/STREAMHONEST] every streaming key is always PRESENT and says which
+--                     of "value" / unreadable-from-client / off it is, and the
+--                     client graphics quality that gates streaming distance
+--                     (T2-25) is stamped alongside it — recorded, never
+--                     changed (D-7)
+--       symbols: STREAM_UNREADABLE, _clientGraphics, savedQualityLevel,
+--                graphicsQualityLevel
+--   [2.4.2/SPANEDGE]  a slot's partSpans admit exactly the frames on which it
+--                     emits a column. PART_SETTLE became a HOLD on the slot
+--                     (`partSettleUntil` / `everPresent` in _entityRecord)
+--                     instead of an offset added to the span open time in
+--                     _updateSpan, and neither span edge carries an offset now
+--       symbols: partSettleUntil, everPresent, PART_SETTLE, partSpanOpen,
+--                _updateSpan
+--   [2.4.3/JOINTRETRY] a life captured before its rig was assembled no longer
+--                     ships a body with an EMPTY joint graph. The respawn path
+--                     has no readiness gate and `_appendNewParts` only
+--                     re-collects joints when it appended something, so a
+--                     bounded retry runs on the existing ~1 Hz rescan throttle
+--       symbols: JOINT_RETRY_MAX, _retryJoints, jointRetries, collectJoints,
+--                declJoints
+--   [2.4.4/NOSELFCERT] the capturePolicy no longer certifies its own code.
+--                     The bare literal `discoveryRadiusBounded = true` is
+--                     GONE: it could not be false, so it detected an old
+--                     recorder and never a regressed one, and the header is
+--                     written before any scan has run so nothing here can
+--                     derive it. The artifact's own discovery counters carry
+--                     the claim instead
+--       symbols: _capturePolicy, discoveryScanRadiusStuds, outOfRadius,
+--                originMode
+--
+-- WHAT 2.3.0 DOES NOT DO, stated so nobody reads it into the list above:
+--   * no per-joint pose is written. `#J` is the bind graph, exactly as before.
+--     Full keyframe animation (D-2's final version) needs a /5 record; the
+--     price is worked out from the survey's real Motor6D counts in
+--     CAPTURE_LAYER.md section 6, and it was deliberately NOT built.
+--   * nothing here has run in a live client. The offline harness drives the
+--     real functions, extracted from this file by text, in a Luau VM.
+--
+-- Full reasoning, the survey measurements it was sized from, and the exact
+-- paste-and-run validation the user must do:
+--   RO3D/RO3D Bundle/evidence/replay/CAPTURE_LAYER.md
 
-local ROCORDER_VERSION = "1.31.1-alpha"
+-- 2.3.1-alpha — HEADER HONESTY. No behaviour change: not one line of recording
+-- code differs from 2.3.0-alpha. What changed is that two claims in the header
+-- above cited artifacts that did not exist, and the gate that was supposed to
+-- catch exactly this could not see them. Both are closed. See the CORRECTED
+-- note in the 2.2.0 block and the honesty note in the 2.3.0 block.
+-- 2.3.2-alpha — COMMENT CORRECTION ONLY. No behaviour change: not one line of
+-- recording code differs from 2.3.1-alpha, and the bytes this file writes are
+-- unchanged. What changed is a CROSS-COMPONENT CLAIM. Clause 3 of the radius
+-- rule at `Tracker:_radiusVerdict` asserted that "the importer therefore sees a
+-- closed span and a keyed-off visibility window". The Blender importer reads
+-- ROCORDER/3 only and refuses a /4 file outright, so it never sees this stream;
+-- the bridge is `recorder_v2/v4_to_v3.py`. Checking the claim against the real
+-- bridge found that the whole-entity radius gap DID survive it — the recorder
+-- was right about the part that is its own — while PARTIAL presence was erased
+-- and never-posed slots were written at the world origin (27 and 76,560 times
+-- on the two real recordings). The converter is fixed and gated; this file only
+-- stops asserting something about a neighbour that had not been measured.
+-- See the CORRECTED IN 2.3.2 note at the [2.3.0/RADIUS] site,
+-- evidence/replay/CAPTURE_LAYER.md 3, and
+-- evidence/replay/blender/results/GAP_FINDINGS.md.
+
+-- ===========================================================================
+-- 2.4.0-alpha — THE RADIUS RULE IS NOW IMPLEMENTED WHERE SUBJECTS ARE CHOSEN.
+--
+-- Still ROCORDER/4. No CONSTITUTIVE record changed. What changed is WHICH
+-- subjects reach the file, and one long-undocumented token is now written down.
+--
+-- ---------------------------------------------------------------------------
+-- WHAT WAS WRONG, MEASURED, and it is worse than "a missing feature".
+--
+-- Every version from 2.3.0 shipped a header saying "a capture RADIUS with
+-- hysteresis, so a recording is bounded by what a shot can actually contain
+-- instead of by the whole map", a settings string saying of MAX_SUBJECTS "the
+-- nearest win; the rest are counted and reported, not dropped silently", a
+-- `capturePolicy` block stamped into every file, and a marker gate that passed.
+-- MEASURED against the code those four described:
+--
+--   * `Subjects.scan` — the function that decides which subjects exist —
+--     contained exactly ONE `Magnitude` reference, `(pos - was).Magnitude
+--     > 0.15`, which is a MOVEMENT test for loose assemblies. There was no
+--     distance-from-origin test and no reference to CAPTURE_RADIUS anywhere in
+--     it.
+--   * `Tracker:applyDiscovery` cut the candidate list at MAX_SUBJECTS in
+--     `ipairs(cands)` order, and `cands` was built by `for a, kind in
+--     pairs(anchors)` — HASH ORDER OVER INSTANCE POINTERS. Not distance, and
+--     not even stable between two runs of the same world.
+--   * Distance was consulted only by `Tracker:_radiusVerdict`, at EMIT time,
+--     AFTER the subject already existed and had already been declared into the
+--     file with `#E`/`#P`/`#J` and had its assets enqueued.
+--
+--   In a probe world with 4 NPCs at ~50 studs and 60 at ~5,000 studs,
+--   MAX_SUBJECTS=4, CAPTURE_RADIUS=300, IDENTICAL ON THREE CONSECUTIVE RUNS:
+--       cap=4  tracked=4  within 300 studs = 0  emitting columns = 0
+--       #E written = 4    #P written = 4
+--   THE RECORDER TRACKED AND DECLARED FOUR SUBJECTS 5,000 STUDS AWAY AND
+--   RECORDED NONE OF THE FOUR STANDING NEXT TO THE CAMERA.
+--
+--   Selection was latent at the default (world subject counts are 45/28/68/28
+--   across the four surveyed games, so only Brookhaven's 68 exceeds 64), but
+--   DECLARATION fired always: MEASURED from the survey, Matchmaking declares
+--   39 subjects of which 6 are within 300 studs; Brookhaven 58 vs 31.
+--
+-- Note what this is an instance of, because it is the failure mode this whole
+-- track is organised around: the code was not merely missing, it was
+-- CONTRADICTED by four separate pieces of bookkeeping that all passed their own
+-- checks. The next recording taken under it would have been cited as validating
+-- a policy that did not exist.
+-- ---------------------------------------------------------------------------
+--
+-- WHAT 2.4.0 DOES:
+--   1. `_captureOrigin()` — ONE definition of the capture origin (camera, then
+--      the local character's HumanoidRootPart), called by BOTH `Subjects.scan`
+--      and `Tracker:snapshot`. Before, the origin existed only inside snapshot
+--      and discovery had no concept of it, which is why the two halves could
+--      not agree. Unreadable origin -> HOLD, never invent, and count it.
+--   2. A distance gate INSIDE `Subjects.scan`, placed before the part walk so
+--      the scan's cost tracks the shot rather than the map. It admits out to
+--      the LEAVE radius (R x H) on purpose: it is a PRE-FILTER, and a
+--      pre-filter tighter than the rule it feeds would starve that rule.
+--      `_radiusVerdict` still owns enter-at-R / leave-at-R*H, unchanged.
+--   3. `Subjects.rank` — the cap, nearest-first, deterministic (ties break on
+--      path, so two passes over an unchanged world return the identical list).
+--      An already-tracked subject keeps its place (scope is NOT a lifecycle
+--      event) but still consumes budget. A candidate in the hysteresis band
+--      that is not yet tracked is DEFERRED, not declared — which also closes
+--      the "declared, zero columns, nothing in the stream saying why" case.
+--   4. Every refusal is COUNTED and the NEAREST refused distance is kept, into
+--      `#H`, `header.streaming` and the debug log. A cap that drops a subject
+--      45 studs from the camera now says so.
+--   5. The `!` keyframe flag is written into the grammar block above. It has
+--      been in every /4 file since 2.0.0 and appeared in no grammar.
+--
+-- PLAYERS ARE UNAFFECTED AND THAT IS THE POINT: they never come from
+-- `Subjects.scan` at all (they come from `Players:GetPlayers()` in
+-- `Tracker:snapshot`), and `_radiusVerdict` returns true for anything that is
+-- not `isSubject`. A player at 5,000 studs is recorded. MEASURED reason,
+-- survey at r=300: Jailbreak's client sees 10 characters and only 2 are within
+-- 300 studs; Blox Fruits' farthest player is 6,319 studs out.
+--
+-- THE DEFAULT RADIUS, and it is not 300 because 300 is a round number.
+-- MEASURED parts/frame by radius, survey v1.2.0, four live games:
+--     game        100   150   200  [300]   500   750  1000  whole map
+--     Matchmaking 236   271   271   271    271   271   271    1,017
+--     Blox Fruits  43    65   201   286    387   387   387      637
+--     Brookhaven   97   252   281   463    637   750  2,339    2,359
+--     Jailbreak    40    40    40    40    133   168   168      672
+-- 300 sits where the curve is still flat in the two games that plateau
+-- (Matchmaking is saturated by 150, Jailbreak by 100) and still cheap in the
+-- one that explodes: Brookhaven pays 5.05x from 300 to 1000, for scenery no
+-- shot contains. Below ~150 subjects plainly in shot start being lost; above
+-- ~500 you pay for a map. INFERRED from those MEASURED rows. Re-derive with
+-- evidence/replay/tools/capture_basis.py.
+--
+-- PROVEN OFFLINE: evidence/replay/recorder_v2/verify_capture_layer.py drives
+-- `_captureOrigin`, `_anchorPos`, `Subjects.scan` and `Subjects.rank` —
+-- EXTRACTED FROM THIS FILE BY TEXT AT RUN TIME, not copy-pasted — in a real
+-- Luau VM, and the radius arms audit DECODED FRAME BYTES rather than tracker
+-- state. NOT PROVEN: nothing in 2.4.0 has run in a live client either.
+-- ===========================================================================
+-- 2.4.1-alpha — REPORTING ONLY. Not one line of the recording, discovery,
+-- radius or encode path changed. `_streamingReport` no longer lets an
+-- unreadable property vanish (MEASURED: 4 of the 5 streaming properties read
+-- `err` in 9 of 9 passes on a live Jailbreak client, and the old nil/""
+-- fallbacks made that indistinguishable from "not recorded"), and the client
+-- graphics quality — which T2-25 measured to gate streaming distance, and
+-- which MOVED mid-session in that same capture — is now stamped into the
+-- header, the meta sidecar and the debug log. See [2.4.1/STREAMHONEST].
+-- The product boundary this serves is written where a user meets it:
+-- ROCORDER/README.md, "Streaming games".
+-- ===========================================================================
+-- 2.4.2-alpha — THE SIDECAR AND THE STREAM NOW AGREE. One behaviour change,
+-- in the presence-span emitter, and it is a RECORDING change: see
+-- [2.4.2/SPANEDGE] at `PART_SETTLE` / `Tracker:_updateSpan`.
+--
+-- MEASURED on a delivered artifact, not inferred from this file: `rivGAP300`,
+-- uid 1182978458, `.rig.json` revision 6 declares fromT 366.4738 (frame 10995)
+-- and partSpans that all start at 367.59728 (frame 11029), while the `.rec`
+-- columns resume at frame 11024. FIVE FRAMES on which the stream carries a
+-- pose and the sidecar says HIDDEN — and the importer honours the sidecar.
+-- The 0.16628 s splits exactly:
+--     0.12000  PART_SETTLE, which was ADDED to the span's open time while the
+--              column was already being written. Fixed here.
+--     0.04628  the G15 two-clock skew, fixed in 2.0.0 — that file is /3.
+-- It mattered more than one respawn: with [2.3.0/RADIUS] live, EVERY return
+-- from capture scope re-opens every slot's span, so this ran on every return.
+--
+-- PART_SETTLE is now a HOLD on the SLOT rather than an offset on the SPAN: for
+-- its window a newly-arrived slot is reported ABSENT, so the assembly
+-- transient is in NEITHER the stream nor the sidecar instead of being in one
+-- and denied by the other. A slot that has been present before is not held.
+--
+-- PROVEN OFFLINE, before/after on one instrument:
+-- `evidence/replay/recorder_v2/verify_span_edge.py` extracts `_entityRecord`,
+-- `_updateSpan`, `_initSpans`, `_spansSnapshot`, `_setScope` and `packBits`
+-- FROM THIS FILE BY TEXT, runs them in a Lua VM, WRITES a `.rec` and a
+-- `.rig.json`, and then hands those two FILES to a checker that decodes the
+-- presence bitmap and applies the importer's own frame arithmetic. On the
+-- 2.4.1 source: radius return FAILS by 4 frames on every slot, a mid-life
+-- attach FAILS by 4, and a part that flickers inside the settle window emits
+-- 2 columns it has no span for. On this source all four arms pass, and the
+-- negative control (one span shifted by one frame) still fails as it must.
+-- NOT PROVEN: nothing in 2.4.x has run in a live client.
+-- ===========================================================================
+-- 2.4.3-alpha — A LIFE IS NO LONGER SEALED WITH A BODY AND NO SKELETON.
+-- One behaviour change, on the rescan throttle: see [2.4.3/JOINTRETRY] at
+-- `Tracker:_retryJoints`.
+--
+-- MEASURED by decoding a delivered artifact, not inferred from this file.
+-- `rivGAP300.rig.json`, 66 players, 422 revisions: SIX revisions declare all
+-- sixteen R15 body part names and ZERO joints — uid 4990658084 rev 2, uid
+-- 1182978458 revs 7/8/10, uid 7663727202 rev 21, uid 5155451383 rev 16
+-- (1-based). Joint-count histogram over the same 422: 15 x309, 5 x29, 4 x15,
+-- 1 x13, 2 x10, 8 x8, 11 x8, 0 x6, 13 x5, 3 x4, 14 x4, 12 x3, 10 x3, 7 x3,
+-- 9 x2. Two facts name the code path: all six report rigType="Custom" while
+-- carrying the full R15 name set, and ALL SIX ARE RESPAWN LIVES — not one is
+-- a first life.
+--
+-- `Tracker:ensure` refuses to capture until a HumanoidRootPart and a Motor6D
+-- exist. `Tracker:_rebuildRefs` — the respawn path — has no such gate and runs
+-- `captureRig` the instant the Character identity changes, so it can snapshot
+-- a body with no joint graph. Nothing repaired it afterwards because the only
+-- later `collectJoints` call sits behind `added > 0` in `_appendNewParts`, and
+-- a respawn appends nothing.
+--
+-- Downstream this is not cosmetic: the importer parents bones through the
+-- joint list, so such a revision imports as fifteen PARENTLESS bones. It is
+-- also what forced the life-boundary object split that REPLAY_STATUS §3.15
+-- misread as "15 objects never return" — a claim retracted in Round 12.
+--
+-- PROVEN OFFLINE, before/after on one instrument:
+-- `evidence/replay/recorder_v2/verify_rig_joints.py` extracts `collectJoints`,
+-- `Tracker:_appendNewParts` and `Tracker:_retryJoints` FROM THIS FILE BY TEXT,
+-- drives them over a character that gains its Motor6Ds late, WRITES a
+-- `.rig.json`, and hands that FILE to a checker that knows nothing else — the
+-- same checker that fails the real delivered `rivGAP300.rig.json` on all six.
+-- NOT PROVEN: nothing in 2.4.x has run in a live client.
+-- ===========================================================================
+-- 2.4.4-alpha — THE HEADER STOPS VOUCHING FOR THE CODE. No behaviour change
+-- in the recorder; ONE KEY IS REMOVED FROM THE `#H` capturePolicy, which is a
+-- FORMAT change and is why this is a version bump rather than a comment edit:
+-- see [2.4.4/NOSELFCERT] at `_capturePolicy`.
+--
+-- `discoveryRadiusBounded = true` was a hard-coded literal. MEASURED, Round
+-- 12: no code path could make it false, so it distinguished a recorder OLDER
+-- than 2.4.0 from a newer one and nothing else — a recorder that had the
+-- distance test removed from `Subjects.scan` would go on stamping `true`, and
+-- the one downstream check that read it would go on passing. It also cannot be
+-- derived at the point it was written: `_capturePolicy` runs at session START,
+-- before a scan exists. Deriving it from `cfg.CAPTURE_RADIUS` instead would
+-- only re-detect configuration, not the code.
+--
+-- RETRACTED, Round 13. This paragraph used to read: "the claim now rests on
+-- `discovery.outOfRadius` — a number, 0 included, ABSENT when no distance test
+-- ran — with `discovery.originMode`." THAT PREMISE IS FALSE and it was written
+-- into five places at once. `outOfRadius = 0` and `originMode` are fields of
+-- the `stats` TABLE LITERAL built in `Subjects.scan` BEFORE the descendant
+-- loop; the only conditional write is `stats.outOfRadius += 1`, downstream of
+-- the distance comparison. Delete the comparison and the scan STILL returns
+-- `outOfRadius = 0` with an `originMode`. Those fields are absent when no SCAN
+-- ran, not when no DISTANCE TEST ran. MEASURED: criterion 2 keyed on them
+-- returned PASS for a regressed recorder, and so did the gate that was
+-- supposed to be arming it.
+--
+-- The claim now rests on the SEPARATION a distance test produces in the
+-- VALUES, which a scan that does not perform it cannot manufacture:
+--
+--     farthestKeptStuds <= radiusStuds * hysteresis < nearestRejectedStuds
+--
+-- `farthestKeptStuds` is assigned inside the ADMITTED branch, so with the
+-- comparison gone it becomes the farthest candidate in the world and leaves
+-- the bound. `nearestRejectedStuds` is assigned inside the REFUSED branch,
+-- which is reachable only THROUGH the comparison. Both travel in
+-- `header.streaming` via `_streamingReport`; `Subjects.rank`'s
+-- `admittedFarthestStuds` carries the same bound per health tick in `#H`, from
+-- a different function, and every sample is checked on its own.
+--
+-- An absent `discoveryRadiusBounded` is NO CLAIM, not a failure, so recordings
+-- from this version validate on their distances.
+--
+-- PROVEN OFFLINE: `evidence/replay/recorder_v2/verify_bounded_gate.py` v2 —
+-- 15 arms that are `.rec` FILES in `results/fixtures/bounded/`, 4 header-shape
+-- arms, plus 6 that feed its source-locator each state it must tell apart. The
+-- regressed file is written by running a transcription of this admit loop with
+-- `if dist > scanRadius then admitted = false end` DELETED, so it is a
+-- measurement rather than a guess about what a regression looks like. MEASURED:
+-- the Round-12 criterion passed NINE of those fifteen, including that one.
+-- `verify_capture_layer.py` ARM 6 is the second site and asserts the key is
+-- ABSENT, so re-adding a self-certifying literal turns it red.
+-- NOT PROVEN: nothing in 2.4.x has run in a live client.
+local ROCORDER_VERSION = "2.4.4-alpha"
+local REC_FORMAT       = "ROCORDER/4"
+local RIG_FORMAT       = "ROCORDER-RIG/4"
+local META_FORMAT      = "ROCORDER-META/2"
 
 if _G.ROCORDER then
     print("[ROCORDER] reload guard: tearing down previous instance v"
@@ -236,9 +811,71 @@ local SETTING_DEFS = {
       desc="Samples per second.",                                  group="Capture",
       min=1,   max=240, int=true },
     { key="MAX_DISTANCE",    type="number", default=0,    label="Max Distance (studs)",
-      desc="Skip players beyond this distance from the camera. 0 = unlimited.",
+      desc="Skip PLAYERS beyond this distance from the camera. 0 = unlimited. "
+        .. "Legacy knob, kept because existing settings.json files set it; it "
+        .. "is NOT the capture radius. CAPTURE_RADIUS scopes discovered "
+        .. "subjects (NPCs, vehicles, assemblies) and never culls a player.",
       group="Capture",
       min=0,   max=100000, int=true },
+    -- 2.3.0: the radius rule. Defaults justified from the four-game survey in
+    -- evidence/replay/survey/results — see CAPTURE_LAYER.md 3.
+    { key="CAPTURE_RADIUS",  type="number", default=300,  label="Capture Radius (studs)",
+      desc="Discovered subjects (NPC rigs, vehicles, moving assemblies) are "
+        .. "recorded while within this distance of the capture origin and stop "
+        .. "being recorded when they leave it. PLAYERS ARE ALWAYS RECORDED "
+        .. "regardless. MEASURED across four live games: at 300 studs the "
+        .. "busiest world in the survey (Brookhaven) holds 463 parts/frame, "
+        .. "under Blender's measured 2,000-object comfort line; at 1000 studs "
+        .. "the same world holds 2,339 and is over it.",
+      group="Capture", min=25, max=10000, int=true },
+    { key="RADIUS_HYSTERESIS", type="number", default=1.2, label="Radius Hysteresis (x)",
+      desc="A subject ENTERS scope at CAPTURE_RADIUS and only LEAVES at "
+        .. "CAPTURE_RADIUS x this. Without the gap a subject sitting on the "
+        .. "boundary flips its presence bitmap every tick.",
+      group="Capture", min=1.0, max=3.0, advanced=true },
+    { key="SUBJECT_KINDS",   type="choice", default="Rigs+Vehicles",
+      label="Subject Kinds",
+      desc="What the discovery layer records besides players.\n"
+        .. "<b>Rigs</b> — anything with a Humanoid or Bones (NPCs, mounts, "
+        .. "skinned props).\n"
+        .. "<b>Rigs+Vehicles</b> (default) — plus assemblies carrying a "
+        .. "VehicleSeat.\n"
+        .. "<b>Rigs+Vehicles+Assemblies</b> — plus any unanchored assembly "
+        .. "that MOVED between two discovery passes (platforms, debris, loose "
+        .. "physics props). Costs the most and is the least likely to matter.",
+      group="Sources", choices={ "Rigs", "Rigs+Vehicles", "Rigs+Vehicles+Assemblies" } },
+    { key="MAX_SUBJECT_PARTS", type="number", default=128,
+      label="Max Parts Per Subject",
+      desc="A discovered subject with more BaseParts than this is REFUSED and "
+        .. "counted, never silently truncated. MEASURED reason: Brookhaven "
+        .. "parents a Humanoid inside a HOUSE, so the survey's subject walk "
+        .. "returned a 1,567-part 'rig' that alone is 67% of everything within "
+        .. "1,000 studs. The largest legitimate subject in four games was 61 "
+        .. "parts. Never applies to players.",
+      group="Capture", min=8, max=4096, int=true, advanced=true },
+    { key="MAX_SUBJECTS",    type="number", default=64,   label="Max Subjects",
+      desc="Cap on how many NEW subjects may start being tracked. The "
+        .. "NEAREST win — candidates are ordered by distance from the capture "
+        .. "origin before the cut, and the refusals are counted with the "
+        .. "nearest refused distance in every #H record and the debug log. "
+        .. "Never applies to players. NOT A HARD LIMIT ON THE TOTAL: a subject "
+        .. "already being tracked is never evicted to make room, because "
+        .. "evicting it would retire its entry and split one NPC into two "
+        .. "armatures downstream — so if the count is lowered, or subjects are "
+        .. "tracked and then the cap is exceeded, the admitted set stays above "
+        .. "it until they leave. MEASURED: MAX=3 with 5 already-tracked "
+        .. "subjects tracks 5. (Through 2.3.2 this sentence claimed "
+        .. "'the nearest win' while the code cut a HASH-ORDERED list and "
+        .. "reported nothing; 2.4.0 is where that half became true, and "
+        .. "2.4.2 is where the 'cap' half stopped overstating itself.)",
+      group="Capture", min=0, max=1024, int=true, advanced=true },
+    { key="DISCOVER_INTERVAL", type="number", default=3.0,
+      label="Discovery Rescan (s)",
+      desc="Seconds between full workspace:GetDescendants discovery passes. "
+        .. "The pass runs in its own coroutine and yields every 2,000 "
+        .. "instances, so it never blocks a sample; its cost is MEASURED into "
+        .. "the #H health records as discoverMs.",
+      group="Capture", min=0.5, max=60, advanced=true },
     -- INCLUDE_LOCAL is a per-source toggle (whether YOU get recorded at all),
     -- so it belongs in Sources rather than the Capture knobs. Lives there
     -- in the UI; the setting key + group string drives both placement and
@@ -267,8 +904,38 @@ local SETTING_DEFS = {
       desc="Seconds between disk writes.",                         group="Capture",
       min=0.05, max=10, advanced=true },
     { key="MAX_CATCHUP_SEC", type="number", default=5.0,  label="Max Catchup (s)",
-      desc="Cap on backfilled frames after a stall.",              group="Capture",
+      desc="Cap on how many tick slots one sample may stand for after a stall. "
+        .. "ROCORDER/4 no longer writes a duplicate frame per slot — it writes "
+        .. "one frame carrying the slot count — so this is a cap on the *k "
+        .. "multiplier, not on bytes.",                             group="Capture",
       min=0,   max=60, advanced=true },
+    -- 2.0.0: ROCORDER/4 knobs.
+    { key="ELIDE_UNCHANGED", type="bool", default=true, label="Elide unchanged columns",
+      desc="Omit a part's pose when it is byte-identical to the same slot's "
+        .. "pose in the previous emitted frame; the per-frame `unchanged` "
+        .. "bitmap says which. MEASURED on the Rivals session: 16.797% of "
+        .. "kept part-columns. Turn OFF to make every frame independently "
+        .. "decodable without carrying state forward.",             group="Capture",
+      advanced=true },
+    { key="LOG_TICK_SKEW",  type="bool", default=false, label="Log per-tick clock skew",
+      desc="Write one debug line per tick with (now - scheduledTickTime). The "
+        .. "aggregate (count/mean/max/histogram) is ALWAYS recorded in the #H "
+        .. "health records and the meta sidecar; this switch adds the raw "
+        .. "per-tick trace, which is ~1 MB per 10 minutes.",         group="Capture",
+      advanced=true },
+    { key="KEYFRAME_SEC",   type="number", default=5.0, label="Keyframe Interval (s)",
+      desc="How often to write a frame in which EVERY entity is spelled out in "
+        .. "full, marked with a trailing '!'. A reader can begin decoding at "
+        .. "any keyframe instead of from the top of the file, which is what "
+        .. "keeps random access possible once unchanged columns are elided. "
+        .. "MEASURED cost on the Rivals session: 134 of 12,834 frames (1.04%), "
+        .. "+574,759 B = +0.122%.",                                  group="Capture",
+      min=0.5, max=60, advanced=true },
+    { key="HEALTH_INTERVAL", type="number", default=5.0, label="Health Record (s)",
+      desc="Seconds between in-band #H health records. These are what make an "
+        .. "unhealthy session impossible to mistake for a clean one — they are "
+        .. "written into the .rec itself, so they survive a crash.",
+      group="Capture", min=1, max=120, advanced=true },
 
     -- Instant Replay
     { key="IR_ENABLED",      type="bool",   default=false, label="Instant Replay",
@@ -312,6 +979,13 @@ local SETTING_DEFS = {
     { key="CAPTURE_VIEWMODEL", type="bool", default=true,  label="POV viewmodel",
       desc="First-person hands + gun rig for FPS games. Auto-detected; "
         .. "imports as a separate Viewmodel collection.",
+      group="Sources" },
+    { key="SRC_SUBJECTS",     type="bool", default=true,  label="World subjects",
+      desc="Record NPC rigs, vehicles and (optionally) moving assemblies "
+        .. "found by walking the world, within CAPTURE_RADIUS. Until 2.2.0 the "
+        .. "recorder's ONLY entity sources were Players:GetPlayers() and one "
+        .. "viewmodel, so an NPC or a vehicle was structurally invisible and "
+        .. "every scale number this project has was a players-only lower bound.",
       group="Sources" },
 }
 
@@ -384,8 +1058,12 @@ end
 ----------------------------------------------------------------
 -- Encoding helpers
 ----------------------------------------------------------------
+-- ROCORDER/4 added "~" and "*" to the frame grammar, so they join the set of
+-- characters a captured name may never contain. Names are display-only under
+-- /4 (identity is (uid, rev, slot)), but keeping them separator-free costs
+-- nothing and keeps the debug log parseable.
 local function sanitizeName(s)
-    return (s:gsub("[;:=,|]", "_"))
+    return (s:gsub("[;:=,|~*]", "_"))
 end
 
 -- MarketplaceService:GetProductInfo yields and makes an HTTP call. Cache the
@@ -478,6 +1156,66 @@ local function matrixToQuat(m00,m01,m02,m10,m11,m12,m20,m21,m22)
         qw = (m10-m01)/s; qx = (m02+m20)/s; qy = (m12+m21)/s; qz = 0.25*s
     end
     return qx,qy,qz,qw
+end
+
+----------------------------------------------------------------
+-- ROCORDER/4 bit packing.
+--
+-- A frame's per-entity presence and unchanged flags are carried as UNPADDED
+-- base64url over ceil(nSlots/8) bytes, LSB first within each byte:
+--     slot i (1-based) -> byte floor((i-1)/8), bit ((i-1)%8)
+-- base64url ("-" and "_" instead of "+" and "/") is chosen so the alphabet
+-- cannot collide with any of the frame separators ";", ":", "|", "~", "*", ",".
+-- Unpadded so "=" never appears either.
+--
+-- Cost, MEASURED on the 863.8 MB Rivals session (measure/v2_price.py):
+--   this scheme                +0.364 B/part/frame   (+0.60% of the file)
+--   an explicit "<slot>=" id column on every column
+--                              +2.618 B/part/frame   (+4.34%)  -> 7.19x worse
+-- and it is only carried on the ~27-slot CURRENT revision, not on the union of
+-- every slot the uid ever had: 11,444 revision-slots / 422 revisions = 27.1
+-- slots per revision against 11,444 / 66 = 173.4 per player, i.e. a per-player
+-- slot table would need a 22-byte bitmap where a per-revision one needs 4.
+----------------------------------------------------------------
+local B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+local B64CHR = {}
+for i = 1, 64 do B64CHR[i - 1] = string.sub(B64URL, i, i) end
+
+-- flags: 1-based boolean array; n: how many slots are declared.
+-- Returns "" for n <= 0.
+local function packBits(flags, n)
+    if n <= 0 then return "" end
+    local nbytes = math.ceil(n / 8)
+    local bytes = table.create and table.create(nbytes) or {}
+    for b = 1, nbytes do
+        local v = 0
+        local base = (b - 1) * 8
+        for j = 0, 7 do
+            local idx = base + j + 1
+            if idx <= n and flags[idx] then v = v + bit32.lshift(1, j) end
+        end
+        bytes[b] = v
+    end
+    local out = table.create and table.create(math.ceil(nbytes / 3) * 4) or {}
+    local o = 0
+    local i = 1
+    while i <= nbytes do
+        local b1 = bytes[i]
+        local b2 = bytes[i + 1]
+        local b3 = bytes[i + 2]
+        o += 1; out[o] = B64CHR[bit32.rshift(b1, 2)]
+        o += 1; out[o] = B64CHR[bit32.band(bit32.lshift(b1, 4), 63)
+                                + (b2 and bit32.rshift(b2, 4) or 0)]
+        if b2 then
+            o += 1; out[o] = B64CHR[bit32.band(bit32.lshift(b2, 2), 63)
+                                    + (b3 and bit32.rshift(b3, 6) or 0)]
+            if b3 then
+                o += 1; out[o] = B64CHR[bit32.band(b3, 63)]
+            end
+        end
+        i += 3
+    end
+    return table.concat(out)
 end
 
 -- Camera source: encodes workspace.CurrentCamera as a single 'cam:' chunk
@@ -1005,6 +1743,7 @@ end
 --   { verts = {x,y,z, ...}, uvs = {u,v, ...},
 --     normals = {x,y,z, ...}, faces = {a,b,c, ...} }   (0-indexed)
 -- Or returns nil + reason string.
+local geomFromEditable   -- fwd decl — defined right after extractMeshFromPart
 local function extractMeshFromPart(part, partInfoRef)
     if not EXTRACT_OK then return nil, "EditableMesh API unavailable" end
     local content
@@ -1047,7 +1786,13 @@ local function extractMeshFromPart(part, partInfoRef)
         return AssetService:CreateEditableMeshAsync(content)
     end)
     if not okem or not em then return nil, "CreateEditableMeshAsync: " .. tostring(em) end
+    return geomFromEditable(em)
+end
 
+-- Walk an EditableMesh into a GEOM/2 table (verts + faces + per-corner UVs).
+-- Shared by extractMeshFromPart (reference meshes) and the WrapDeformer path
+-- (engine-deformed layered garments). Forward-declared above extractMeshFromPart.
+geomFromEditable = function(em)
     -- One-time API capability probe: tells us EXACTLY which UV accessors this
     -- Roblox build exposes, so if UVs still come out flat we know whether
     -- GetFaceUVs is even available (vs needing a different method).
@@ -1549,6 +2294,517 @@ local function extractClothingAssets(clothing, dbg)
     if clothing.shirt  then _extractImageRef(clothing.shirt, dbg);  task.wait() end
     if clothing.pants  then _extractImageRef(clothing.pants, dbg);  task.wait() end
     if clothing.tshirt then _extractImageRef(clothing.tshirt, dbg); task.wait() end
+end
+
+----------------------------------------------------------------
+-- Layered clothing: ENGINE-DEFORMED garment capture (WrapDeformer).
+--
+-- The engine wraps layered garments onto the body on the GPU; the raw asset is
+-- only the reference (undeformed) mesh. WrapDeformer:CreateEditableMeshAsync()
+-- returns "an EditableMesh corresponding to the deformed parent mesh geometry"
+-- — Roblox's OWN wrap result, exact, same topology as the reference (so the
+-- garment's authored UVs/textures still apply). Probe-verified working from
+-- the executor.
+--
+-- For each layered garment on a character we clone the whole character
+-- (hidden, anchored, scripts stripped, parked far below the map), attach a
+-- WrapDeformer with the garment's reference cage (the WrapLayer's inputs),
+-- give the engine a beat, read the deformed mesh, and save it as
+-- deformed_<uid>_<partName>.geom.json. The rig entry gets
+-- `deformedGeom = "<that name>"` so the importer places the REAL geometry
+-- and skips wrap reconstruction entirely. Runs async; never touches the live
+-- character.
+----------------------------------------------------------------
+-- Per-vertex UV map of an EditableMesh: vid -> {u, v} (first face corner seen).
+local function _vertexUVs(em)
+    local uv = {}
+    local uvCache = {}
+    local function uvFor(uvid)
+        if uvid == nil then return nil end
+        local c = uvCache[uvid]
+        if c then return c end
+        local okU, val = pcall(em.GetUV, em, uvid)
+        if okU and val then uvCache[uvid] = { val.X, val.Y }; return uvCache[uvid] end
+        return nil
+    end
+    local fids
+    if not pcall(function() fids = em:GetFaces() end) or not fids then return uv end
+    for i, fid in ipairs(fids) do
+        local fv, fuv
+        pcall(function() fv = em:GetFaceVertices(fid) end)
+        pcall(function() fuv = em:GetFaceUVs(fid) end)
+        if fv and fuv then
+            for k = 1, math.min(#fv, #fuv) do
+                if uv[fv[k]] == nil then uv[fv[k]] = uvFor(fuv[k]) end
+            end
+        end
+        if i % 400 == 0 then paceExtractor() end
+    end
+    return uv
+end
+
+local function captureDeformedGarments(player, char, rig, refs, dbg)
+    if not EXTRACT_OK or not char then return end
+    local garments = {}
+    for _, p in ipairs(rig.parts) do
+        if p.layered and p.referenceMeshId then garments[#garments + 1] = p end
+    end
+    if #garments == 0 then return end
+    local okNew, testWd = pcall(Instance.new, "WrapDeformer")
+    if not okNew or not testWd then
+        if dbg then dbg("  DEFORM: WrapDeformer unavailable on this client") end
+        return
+    end
+    testWd:Destroy()
+
+    _G.ROCORDER_DEFORM_PENDING = (_G.ROCORDER_DEFORM_PENDING or 0) + 1
+    task.spawn(function()
+        local okTask, errTask = pcall(function()
+        -- Structural readiness (NOT a motion wait): ensure can fire before the
+        -- character's Motor6Ds finish assembling, which is how rigs got
+        -- recorded with joints=0 and animation-contaminated rest poses. Poll
+        -- for the RIG STRUCTURE briefly, then late-fill rig.joints so the
+        -- true rest pose is computable analytically from C0/C1.
+        local jdeadline = os.clock() + 2.5
+        while os.clock() < jdeadline do
+            if char:FindFirstChildWhichIsA("Motor6D", true) then break end
+            task.wait(0.1)
+        end
+        if #rig.joints == 0 then
+            for _, dsc in ipairs(char:GetDescendants()) do
+                if dsc:IsA("Motor6D") and dsc.Part0 and dsc.Part1 then
+                    rig.joints[#rig.joints + 1] = {
+                        name  = dsc.Name,
+                        part0 = dsc.Part0.Name,
+                        part1 = dsc.Part1.Name,
+                        c0    = { dsc.C0:GetComponents() },
+                        c1    = { dsc.C1:GetComponents() },
+                    }
+                end
+            end
+            if dbg then
+                dbg(fmt("  DEFORM: late joint scan -> %d Motor6Ds", #rig.joints))
+            end
+        end
+        if #rig.joints == 0 then
+            -- Jointless rig (custom animation system, e.g. CAC): derive the
+            -- joints from the body parts' RigAttachments — the authored data
+            -- Motor6Ds are BUILT from (C0/C1 are exactly the paired attachment
+            -- CFrames). Ships with the mesh assets, scales with the avatar,
+            -- present on any R15-family body regardless of how it's animated.
+            local R15_PARENT = {
+                LowerTorso = "HumanoidRootPart", UpperTorso = "LowerTorso",
+                Head = "UpperTorso",
+                LeftUpperArm = "UpperTorso", LeftLowerArm = "LeftUpperArm",
+                LeftHand = "LeftLowerArm",
+                RightUpperArm = "UpperTorso", RightLowerArm = "RightUpperArm",
+                RightHand = "RightLowerArm",
+                LeftUpperLeg = "LowerTorso", LeftLowerLeg = "LeftUpperLeg",
+                LeftFoot = "LeftLowerLeg",
+                RightUpperLeg = "LowerTorso", RightLowerLeg = "RightUpperLeg",
+                RightFoot = "RightLowerLeg",
+            }
+            local byName = {}
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("BasePart") and byName[d.Name] == nil then
+                    byName[d.Name] = d
+                end
+            end
+            for childName, parentName in pairs(R15_PARENT) do
+                local cpart, ppart = byName[childName], byName[parentName]
+                if cpart and ppart then
+                    local c0att, c1att
+                    for _, a in ipairs(ppart:GetChildren()) do
+                        if a:IsA("Attachment") and a.Name:match("RigAttachment$") then
+                            local b = cpart:FindFirstChild(a.Name)
+                            if b and b:IsA("Attachment") then
+                                c0att, c1att = a, b
+                                break
+                            end
+                        end
+                    end
+                    if c0att and c1att then
+                        rig.joints[#rig.joints + 1] = {
+                            name  = childName,
+                            part0 = parentName,
+                            part1 = childName,
+                            c0    = { c0att.CFrame:GetComponents() },
+                            c1    = { c1att.CFrame:GetComponents() },
+                        }
+                    end
+                end
+            end
+            if dbg then
+                dbg(fmt("  DEFORM: joints derived from RigAttachments -> %d",
+                    #rig.joints))
+            end
+        end
+
+        -- Body source: a hidden clone of the LIVE character posed at the rig's
+        -- restCFrames — the wrap target is then the SAME skeleton, proportions,
+        -- and stance the importer displays, by construction. (A bind twin from
+        -- the HumanoidDescription was tried and abandoned: description bodies
+        -- have different bundle proportions than the in-game character —
+        -- measured shoulders 3.00 vs 3.23, arms 1.40 vs 1.21 — so the engine
+        -- fitted garments to a skeleton Blender never shows.)
+        local okC, body = pcall(function()
+            char.Archivable = true
+            return char:Clone()
+        end)
+        if not okC or not body then
+            if dbg then dbg("  DEFORM: character clone failed: " .. tostring(body)) end
+            return
+        end
+        body.Name = "ROCORDER_deform_rig"
+        pcall(function()
+            for _, d in ipairs(body:GetDescendants()) do
+                if d:IsA("BaseScript") or d:IsA("ModuleScript") or d:IsA("Sound") then
+                    d:Destroy()
+                elseif d:IsA("BasePart") then
+                    d.Anchored = true
+                    d.CanCollide = false
+                    d.Transparency = 1
+                end
+            end
+        end)
+        body.Parent = workspace
+        pcall(function()
+            body:PivotTo(char:GetPivot() * CFrame.new(0, -1000, 0))
+        end)
+        -- Pose the clone at the TRUE rest pose, computed analytically from
+        -- the Motor6D chain with Transform = identity: child = parent*C0*C1^-1.
+        -- Exact, instant, independent of whatever animation was playing.
+        -- Jointless rigs fall back to the rig restCFrames (posed snapshot).
+        local cloneJoints = {}
+        for _, d in ipairs(body:GetDescendants()) do
+            if d:IsA("Motor6D") and d.Part0 and d.Part1 then
+                cloneJoints[#cloneJoints + 1] = d
+            end
+        end
+        if #cloneJoints > 0 then
+            local done = {}
+            local function poseFrom(part)
+                for _, j in ipairs(cloneJoints) do
+                    if j.Part0 == part and not done[j] then
+                        done[j] = true
+                        pcall(function()
+                            j.Part1.CFrame = part.CFrame * j.C0 * j.C1:Inverse()
+                        end)
+                        poseFrom(j.Part1)
+                    end
+                end
+            end
+            local root = body:FindFirstChild("HumanoidRootPart", true)
+                or cloneJoints[1].Part0
+            poseFrom(root)
+            if dbg then
+                dbg(fmt("  DEFORM: clone posed analytically via %d Motor6Ds",
+                    #cloneJoints))
+            end
+        elseif #rig.joints > 0 then
+            -- No Motor6D instances but joints exist (derived from
+            -- RigAttachments above, or late-filled): pose the clone
+            -- analytically from rig.joints — same child = parent*C0*C1^-1 walk.
+            local byName = {}
+            for _, d in ipairs(body:GetDescendants()) do
+                if d:IsA("BasePart") and byName[d.Name] == nil then
+                    byName[d.Name] = d
+                end
+            end
+            local jointsByParent = {}
+            for _, j in ipairs(rig.joints) do
+                jointsByParent[j.part0] = jointsByParent[j.part0] or {}
+                table.insert(jointsByParent[j.part0], j)
+            end
+            local function poseFrom(name)
+                local plist = jointsByParent[name]
+                if not plist then return end
+                local ppart = byName[name]
+                if not ppart then return end
+                for _, j in ipairs(plist) do
+                    local cpart = byName[j.part1]
+                    if cpart and j.c0 and #j.c0 >= 12 and j.c1 and #j.c1 >= 12 then
+                        pcall(function()
+                            cpart.CFrame = ppart.CFrame
+                                * CFrame.new(unpack(j.c0))
+                                * CFrame.new(unpack(j.c1)):Inverse()
+                        end)
+                        poseFrom(j.part1)
+                    end
+                end
+            end
+            poseFrom("HumanoidRootPart")
+            if dbg then
+                dbg(fmt("  DEFORM: clone posed analytically via %d rig joints",
+                    #rig.joints))
+            end
+        else
+            local rigByName = {}
+            for _, p in ipairs(rig.parts) do rigByName[p.name] = p end
+            local rootOff
+            do
+                local hrp = body:FindFirstChild("HumanoidRootPart", true)
+                local e = hrp and rigByName[hrp.Name]
+                if hrp and e and e.restCFrame and #e.restCFrame >= 12 then
+                    rootOff = hrp.CFrame * CFrame.new(unpack(e.restCFrame)):Inverse()
+                end
+            end
+            if rootOff then
+                for _, d in ipairs(body:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        local e = rigByName[d.Name]
+                        if e and e.restCFrame and #e.restCFrame >= 12 then
+                            pcall(function()
+                                d.CFrame = rootOff * CFrame.new(unpack(e.restCFrame))
+                            end)
+                        end
+                    end
+                end
+            end
+        end
+        -- Emit the posed stance so the importer displays rest in this exact
+        -- pose (first-wins on duplicate names; only body parts are consumed).
+        rig.bindPose = {}
+        for _, d in ipairs(body:GetDescendants()) do
+            if d:IsA("BasePart") and rig.bindPose[d.Name] == nil then
+                rig.bindPose[d.Name] = { d.CFrame:GetComponents() }
+            end
+        end
+
+        -- 1) Body cage bucket from the LIVE character's cage assets and scales,
+        -- placed at the posed clone's part CFrames. Each entry keeps the owning
+        -- part name so garment vertices can be skin-weighted to their true part.
+        local bucketW = {}
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("MeshPart") and part:FindFirstChildOfClass("WrapTarget")
+                and not part:FindFirstChildOfClass("WrapLayer") then
+                local bodyPart = body:FindFirstChild(part.Name, true)
+                local placeCF = (bodyPart and bodyPart:IsA("BasePart"))
+                    and bodyPart.CFrame or nil
+                local wt = part:FindFirstChildOfClass("WrapTarget")
+                if placeCF then
+                    local okEm, emT = pcall(function()
+                        return AssetService:CreateEditableMeshAsync(Content.fromUri(wt.CageMeshId))
+                    end)
+                    if okEm and emT then
+                        local uvs = _vertexUVs(emT)
+                        local ms
+                        pcall(function() ms = part.MeshSize end)
+                        local sx, sy, sz = 1, 1, 1
+                        if ms and ms.X > 1e-4 and ms.Y > 1e-4 and ms.Z > 1e-4 then
+                            sx = part.Size.X / ms.X
+                            sy = part.Size.Y / ms.Y
+                            sz = part.Size.Z / ms.Z
+                        end
+                        for _, vid in ipairs(emT:GetVertices()) do
+                            local u = uvs[vid]
+                            if u then
+                                local key = fmt("%.3f:%.3f", u[1], u[2])
+                                if bucketW[key] == nil then
+                                    local pv = emT:GetPosition(vid)
+                                    bucketW[key] = {
+                                        p = placeCF * Vector3.new(pv.X*sx, pv.Y*sy, pv.Z*sz),
+                                        n = part.Name,
+                                    }
+                                end
+                            end
+                        end
+                        emT:Destroy()
+                    end
+                end
+                paceExtractor()
+            end
+        end
+        local nB = 0
+        for _ in pairs(bucketW) do nB += 1 end
+        if nB == 0 then
+            if dbg then dbg("  DEFORM: no body cage verts readable — skip") end
+            pcall(function() body:Destroy() end)
+            return
+        end
+        local function lookup(u, v)
+            for _, du in ipairs({0, -0.001, 0.001}) do
+                for _, dv in ipairs({0, -0.001, 0.001}) do
+                    local hit = bucketW[fmt("%.3f:%.3f", u + du, v + dv)]
+                    if hit then return hit end
+                end
+            end
+            return nil
+        end
+
+        local liveTorso = char:FindFirstChild("UpperTorso", true)
+            or char:FindFirstChild("Torso", true)
+        local bodyTorso = body:FindFirstChild("UpperTorso", true)
+            or body:FindFirstChild("Torso", true)
+
+        -- 2) per garment: host on the clone, pinned at the live garment's
+        -- torso-relative weld offset; deformer cage = reference cage rebuilt to
+        -- the body's shape; ENGINE computes the wrap; per-vertex part labels
+        -- derived from the nearest cage vertex are saved for exact skinning.
+        for _, p in ipairs(garments) do
+            local host, liveG
+            for _, d in ipairs(body:GetDescendants()) do
+                if d:IsA("MeshPart") and d:FindFirstChildOfClass("WrapLayer")
+                    and math.abs(d.Size.X - p.size[1]) < 1e-3
+                    and math.abs(d.Size.Y - p.size[2]) < 1e-3
+                    and math.abs(d.Size.Z - p.size[3]) < 1e-3 then
+                    host = d
+                    break
+                end
+            end
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("MeshPart") and d:FindFirstChildOfClass("WrapLayer")
+                    and math.abs(d.Size.X - p.size[1]) < 1e-3
+                    and math.abs(d.Size.Y - p.size[2]) < 1e-3
+                    and math.abs(d.Size.Z - p.size[3]) < 1e-3 then
+                    liveG = d
+                    break
+                end
+            end
+            if host and liveG and liveTorso and bodyTorso then
+                pcall(function()
+                    host.Anchored = true
+                    host.CFrame = bodyTorso.CFrame
+                        * liveTorso.CFrame:ToObjectSpace(liveG.CFrame)
+                end)
+            end
+            if host then
+                local did = fmt("deformed_%d_%s", player.UserId, p.name)
+                local okAll, err = pcall(function()
+                    -- The engine pairs the WrapDeformer's cage against the
+                    -- sibling WrapLayer's BaseWrap cage — the OUTER envelope
+                    -- (CageMeshId), NOT ReferenceMeshId. Proof: feeding the
+                    -- reference cage returned the mesh shrunk by exactly one
+                    -- garment thickness (0.92->0.68 depth), and feeding the
+                    -- body surface compressed the whole coat inward (the
+                    -- "sleeves pinched, no collar" A/B). So the deformer cage
+                    -- must be where the OUTER cage belongs AFTER the wrap:
+                    --     deformer[uv] = outer[uv] + (bodyTarget[uv] - reference[uv])
+                    -- which makes the engine-seen displacement equal the true
+                    -- wrap field (target - reference). All three cages share
+                    -- the canonical UV space (verified exact).
+                    local function originCF(comps)
+                        if comps and #comps >= 12 then
+                            return CFrame.new(unpack(comps))
+                        end
+                        return CFrame.new()
+                    end
+                    local ioCF = originCF(p.importOrigin)
+                    local tOut = ioCF:Inverse() * originCF(p.cageOrigin)
+                    local tRef = ioCF:Inverse() * originCF(p.referenceOrigin)
+
+                    -- reference cage positions by canonical UV (host-mesh-local)
+                    local refByUV = {}
+                    do
+                        local emR = AssetService:CreateEditableMeshAsync(
+                            Content.fromUri(p.referenceMeshId))
+                        local rUVs = _vertexUVs(emR)
+                        for _, vid in ipairs(emR:GetVertices()) do
+                            local u = rUVs[vid]
+                            if u then
+                                local key = fmt("%.3f:%.3f", u[1], u[2])
+                                if refByUV[key] == nil then
+                                    refByUV[key] = tRef * emR:GetPosition(vid)
+                                end
+                            end
+                        end
+                        emR:Destroy()
+                    end
+                    local function refLookup(u, v)
+                        for _, du in ipairs({0, -0.001, 0.001}) do
+                            for _, dv in ipairs({0, -0.001, 0.001}) do
+                                local hit = refByUV[fmt("%.3f:%.3f", u + du, v + dv)]
+                                if hit then return hit end
+                            end
+                        end
+                        return nil
+                    end
+
+                    -- outer cage, repositioned to its post-wrap location
+                    local emCage = AssetService:CreateEditableMeshAsync(
+                        Content.fromUri(p.cageMeshId))
+                    local oUVs = _vertexUVs(emCage)
+                    local matched = 0
+                    local cageP, cageN = {}, {}
+                    for _, vid in ipairs(emCage:GetVertices()) do
+                        local u = oUVs[vid]
+                        if u then
+                            local hit = lookup(u[1], u[2])
+                            local rp = refLookup(u[1], u[2])
+                            if hit and rp then
+                                local tp = host.CFrame:PointToObjectSpace(hit.p)
+                                local op = tOut * emCage:GetPosition(vid)
+                                local np = op + (tp - rp)
+                                emCage:SetPosition(vid, np)
+                                matched += 1
+                                cageP[#cageP + 1] = np
+                                cageN[#cageN + 1] = hit.n
+                            end
+                        end
+                    end
+                    local old = host:FindFirstChildOfClass("WrapDeformer")
+                    if old then old:Destroy() end
+                    local wd = Instance.new("WrapDeformer")
+                    wd.Parent = host
+                    wd:SetCageMeshContent(Content.fromObject(emCage), CFrame.new())
+                    task.wait(0.5)
+                    local em = wd:CreateEditableMeshAsync()
+                    local geom = geomFromEditable(em)
+                    if not geom then error("geom walk failed") end
+                    -- per-vertex skin labels: nearest deformer-cage vertex's part
+                    local partIdx, partList = {}, {}
+                    local function idxOf(nm)
+                        local i = partIdx[nm]
+                        if not i then
+                            partList[#partList + 1] = nm
+                            i = #partList
+                            partIdx[nm] = i
+                        end
+                        return i
+                    end
+                    local vparts = {}
+                    local nv = #geom.verts / 3
+                    for vi = 1, nv do
+                        local vx = geom.verts[vi*3 - 2]
+                        local vy = geom.verts[vi*3 - 1]
+                        local vz = geom.verts[vi*3]
+                        local bd, bj = math.huge, nil
+                        for ci = 1, #cageP do
+                            local c = cageP[ci]
+                            local dx, dy, dz = c.X - vx, c.Y - vy, c.Z - vz
+                            local dd = dx*dx + dy*dy + dz*dz
+                            if dd < bd then bd, bj = dd, ci end
+                        end
+                        vparts[vi] = bj and idxOf(cageN[bj]) or 0
+                        if vi % 16 == 0 then paceExtractor() end
+                    end
+                    geom.vparts = vparts
+                    geom.partNames = partList
+                    local okW = pcall(writefile, _geomPath(did),
+                        HttpService:JSONEncode(geom))
+                    if not okW then error("writefile failed") end
+                    p.deformedGeom = did
+                    p.bindCFrame = { host.CFrame:GetComponents() }
+                    if dbg then
+                        dbg(fmt("  DEFORM %s OK -> %s (%d verts, cage %d matched, %d parts labeled)",
+                            p.name, did, nv, matched, #partList))
+                    end
+                end)
+                if not okAll and dbg then
+                    dbg(fmt("  DEFORM %s FAILED: %s", p.name, tostring(err)))
+                end
+            elseif dbg then
+                dbg(fmt("  DEFORM %s: no host on body source", p.name))
+            end
+            task.wait()
+        end
+        pcall(function() body:Destroy() end)
+        end)
+        _G.ROCORDER_DEFORM_PENDING = math.max(0, (_G.ROCORDER_DEFORM_PENDING or 1) - 1)
+        if not okTask and dbg then
+            dbg(fmt("  DEFORM task CRASHED: %s", tostring(errTask)))
+        end
+    end)
 end
 
 ----------------------------------------------------------------
@@ -2342,6 +3598,20 @@ end
 ----------------------------------------------------------------
 -- Rig capture
 ----------------------------------------------------------------
+-- Normalize an asset reference (a string ContentId or a Content object) to a
+-- string that still carries the numeric asset id, or nil. Cage-mesh properties
+-- vary in type (Content vs ContentId) across engine versions, and collectAssetIds
+-- only parses strings.
+local function _assetRefStr(v)
+    if type(v) == "string" then
+        return (v ~= "" and v:match("%d%d%d%d+")) and v or nil
+    elseif typeof(v) == "Content" then
+        local s = tostring(v)
+        return (s and s:match("%d%d%d%d+")) and s or nil
+    end
+    return nil
+end
+
 -- Pull every asset reference + geometry hint off a single BasePart so the
 -- Blender importer can fetch the real mesh + texture instead of a box.
 -- Handles MeshPart (MeshId/TextureID/SurfaceAppearance) AND legacy
@@ -2385,11 +3655,72 @@ local function partInfo(part, boneName)
         if okmt and mt then info.meshType = mt.Name end
     end
 
-    -- SurfaceAppearance PBR color map (modern layered clothing / accessories)
+    -- SurfaceAppearance PBR maps (modern layered clothing / accessories).
+    -- These parts frequently have NO classic TextureID — their whole look is
+    -- the SurfaceAppearance. ColorMap is the albedo; NormalMap / MetalnessMap /
+    -- RoughnessMap add surface detail. AlphaMode decides how the color map's
+    -- alpha reads: "Transparency" = real see-through (lashes, brows, cut-out
+    -- garment edges), "Overlay" = blend over the base color/texture. The
+    -- importer needs AlphaMode to avoid painting transparent cut-outs as solid
+    -- colored cards.
     local sa = part:FindFirstChildOfClass("SurfaceAppearance")
     if sa then
-        local ok, cm = pcall(function() return sa.ColorMap end)
-        if ok and cm and cm ~= "" then info.colorMap = cm end
+        local function saId(prop)
+            local ok, v = pcall(function() return sa[prop] end)
+            if ok and v and v ~= "" then return v end
+            return nil
+        end
+        info.colorMap     = saId("ColorMap")
+        info.normalMap    = saId("NormalMap")
+        info.metalnessMap = saId("MetalnessMap")
+        info.roughnessMap = saId("RoughnessMap")
+        local okA, am = pcall(function() return sa.AlphaMode end)
+        if okA and am then info.colorMapAlpha = am.Name end
+    end
+
+    -- Layered clothing (3D garments: hoodies, jackets, layered pants, lashes…).
+    -- A garment's WrapLayer holds the reference cage Roblox morphs onto the body;
+    -- each body part's WrapTarget holds the destination cage. Capturing both cage
+    -- meshes (they extract through the same GEOM path, UVs included) lets the
+    -- importer replicate the fit instead of importing the un-morphed reference.
+    local wl = part:FindFirstChildOfClass("WrapLayer")
+    if wl then
+        info.layered = true
+        local okc, c = pcall(function() return wl.CageMeshId end)
+        if okc then info.cageMeshId = _assetRefStr(c) end
+        -- ReferenceMeshId: the INNER cage — the reference body shape the garment
+        -- was authored around. THIS is the deformation source: Roblox morphs
+        -- reference cage -> the avatar's WrapTarget cage (matched by the shared
+        -- canonical cage UV) and the garment rides that smooth field, which
+        -- preserves its thickness/volume automatically. CageMeshId is the OUTER
+        -- cage — the garment's outer envelope, used only as the wrap target for
+        -- the NEXT layer stacked on top (see Order).
+        local okr, rm = pcall(function() return wl.ReferenceMeshId end)
+        if okr then info.referenceMeshId = _assetRefStr(rm) end
+        local oko, o = pcall(function() return wl.Order end)
+        if oko and type(o) == "number" then info.wrapOrder = o end
+        local okp, pf = pcall(function() return wl.Puffiness end)
+        if okp and type(pf) == "number" then info.puffiness = pf end
+        -- Origins: CFrames that position each cage relative to the render mesh.
+        -- The extracted meshes are bbox-centred, so these are the only way to
+        -- know where the garment sits on its full-body cages.
+        local okco, co = pcall(function() return wl.CageOrigin end)
+        if okco and typeof(co) == "CFrame" then info.cageOrigin = { co:GetComponents() } end
+        local okio, io = pcall(function() return wl.ImportOrigin end)
+        if okio and typeof(io) == "CFrame" then info.importOrigin = { io:GetComponents() } end
+        local okro, ro = pcall(function() return wl.ReferenceOrigin end)
+        if okro and typeof(ro) == "CFrame" then info.referenceOrigin = { ro:GetComponents() } end
+    end
+    local wt = part:FindFirstChildOfClass("WrapTarget")
+    if wt then
+        local okc, c = pcall(function() return wt.CageMeshId end)
+        if okc then info.wrapTargetCage = _assetRefStr(c) end
+        -- Body-side origins too: this avatar's cages happened to sit right with
+        -- no adjustment, but other bodies may need them.
+        local okco, co = pcall(function() return wt.CageOrigin end)
+        if okco and typeof(co) == "CFrame" then info.wrapTargetCageOrigin = { co:GetComponents() } end
+        local okio, io = pcall(function() return wt.ImportOrigin end)
+        if okio and typeof(io) == "CFrame" then info.wrapTargetImportOrigin = { io:GetComponents() } end
     end
 
     -- Decals / Textures on the part (the classic FACE lives here, plus logos
@@ -2716,6 +4047,55 @@ local function _viewmodelDiagnostic(debugLog, gate)
     debugLog("=== end viewmodel scan diagnostic ===")
 end
 
+----------------------------------------------------------------
+-- Joint graph, keyed on SLOT INDEX (ROCORDER/4, fix 5).
+--
+-- Until 2.0.0 a joint was {name, part0="RightLowerArm", part1="RightHand"} —
+-- an identity keyed on Instance.Name, which LEVEL1_REGISTER A8 forbids and
+-- TEST_RESULTS proved dead (Phantom Forces randomises names, including
+-- `Workspace`). It was ALSO already broken on its own terms: the part list
+-- de-duplicates names (`Handle`, `Handle_2`, ...) while the joint recorded the
+-- raw name, so on any rig with a repeated part name the join silently pointed
+-- at the wrong part.
+--
+-- `part0Slot` / `part1Slot` are the identity now: 0-based indices into this
+-- revision's slot table, which is exactly what the frame columns are keyed on.
+-- `part0` / `part1` are retained as DISPLAY strings and now carry the
+-- de-duplicated slot name, so they agree with parts[].name for the first time.
+-- A slot of -1 means the Motor6D points at something outside our slot table
+-- (it happens — a Motor6D endpoint can live outside the character). That is
+-- LOGGED, not silently papered over.
+local function collectJoints(container, refs, debugLog, uid)
+    local slotOf, nameOf = {}, {}
+    for i, r in ipairs(refs) do
+        if r.inst then slotOf[r.inst] = i - 1; nameOf[r.inst] = r.name end
+    end
+    local joints, unresolved = {}, 0
+    for _, dsc in ipairs(container:GetDescendants()) do
+        if dsc:IsA("Motor6D") then
+            local p0, p1 = dsc.Part0, dsc.Part1
+            if p0 and p1 then
+                local s0, s1 = slotOf[p0], slotOf[p1]
+                if s0 == nil or s1 == nil then unresolved += 1 end
+                joints[#joints + 1] = {
+                    name      = dsc.Name,
+                    part0Slot = s0 or -1,
+                    part1Slot = s1 or -1,
+                    part0     = nameOf[p0] or sanitizeName(p0.Name),
+                    part1     = nameOf[p1] or sanitizeName(p1.Name),
+                    c0        = { dsc.C0:GetComponents() },
+                    c1        = { dsc.C1:GetComponents() },
+                }
+            end
+        end
+    end
+    if unresolved > 0 and debugLog then
+        debugLog(fmt("uid=%s %d of %d Motor6D endpoints are NOT tracked slots "
+            .. "(recorded as slot -1)", tostring(uid), unresolved, #joints))
+    end
+    return joints
+end
+
 local function captureViewmodelRig(vmodel)
     if not vmodel then return nil, nil end
     local rig = {
@@ -2750,20 +4130,7 @@ local function captureViewmodelRig(vmodel)
             refs[#refs + 1] = { name = nm, inst = desc }
         end
     end
-    for _, dsc in ipairs(vmodel:GetDescendants()) do
-        if dsc:IsA("Motor6D") then
-            local p0, p1 = dsc.Part0, dsc.Part1
-            if p0 and p1 then
-                rig.joints[#rig.joints + 1] = {
-                    name  = dsc.Name,
-                    part0 = sanitizeName(p0.Name),
-                    part1 = sanitizeName(p1.Name),
-                    c0    = { dsc.C0:GetComponents() },
-                    c1    = { dsc.C1:GetComponents() },
-                }
-            end
-        end
-    end
+    rig.joints = collectJoints(vmodel, refs, nil, VIEWMODEL_UID)
     return rig, refs
 end
 
@@ -2897,21 +4264,807 @@ local function captureRig(player)
             .. "%s (game-replaced body part meshes)", applied, player.Name))
     end
 
-    for _, dsc in ipairs(char:GetDescendants()) do
-        if dsc:IsA("Motor6D") then
-            local p0, p1 = dsc.Part0, dsc.Part1
-            if p0 and p1 then
-                rig.joints[#rig.joints + 1] = {
-                    name  = dsc.Name,
-                    part0 = sanitizeName(p0.Name),
-                    part1 = sanitizeName(p1.Name),
-                    c0    = { dsc.C0:GetComponents() },
-                    c1    = { dsc.C1:GetComponents() },
-                }
+    rig.joints = collectJoints(char, refs, nil, player.UserId)
+    return rig, refs
+end
+
+----------------------------------------------------------------
+-- [2.4.0/SCANRADIUS]  THE CAPTURE ORIGIN — ONE definition, two consumers.
+--
+-- Until 2.4.0 the origin existed in exactly one place, `Tracker:snapshot`, and
+-- the DISCOVERY side had no concept of it at all. That is the whole of defect
+-- 3.11: a distance rule enforced at emit time only, over a subject set chosen
+-- without reference to distance.
+--
+-- The reference is the CAMERA, falling back to the local character's
+-- HumanoidRootPart. The survey took distance from the camera and that is the
+-- right reference: culling is relative to what a shot can contain, and in a
+-- first-person game the camera and the character diverge (the viewmodel layer
+-- in this same file exists because of that divergence). Returns
+-- `position, mode` where mode is "camera" | "character" | "none"; nil position
+-- means UNREADABLE, and every consumer HOLDS rather than inventing a verdict.
+local function _captureOrigin()
+    local cam = workspace.CurrentCamera
+    if cam then
+        local okc, p = pcall(function() return cam.CFrame.Position end)
+        if okc and p then return p, "camera" end
+    end
+    local lp = Players.LocalPlayer
+    local char = lp and lp.Character
+    if char then
+        local r = char:FindFirstChild("HumanoidRootPart")
+        if r and r:IsA("BasePart") then
+            local okr, p = pcall(function() return r.Position end)
+            if okr and p then return p, "character" end
+        end
+    end
+    return nil, "none"
+end
+
+-- [2.4.0/SCANRADIUS]  Where a discovery CANDIDATE is, for the distance gate.
+--
+-- Deliberately NOT `Model:GetPivot()`. A Model with no BaseParts pivots at the
+-- IDENTITY CFrame — the WORLD ORIGIN — so a part-less Model would measure as
+-- 0 studs away and win every cap slot it competed for. Writing the world
+-- origin for something whose position is unknown is the exact defect class the
+-- /4 -> /3 bridge shipped (76,560 identity poses), and it is not being
+-- reintroduced here in the one function whose whole job is to rank by
+-- distance. A candidate with no readable part position returns nil, and nil
+-- sorts LAST and is admitted rather than refused — held, not invented.
+local function _anchorPos(inst)
+    if inst == nil or inst.Parent == nil then return nil end
+    local part = nil
+    if inst:IsA("BasePart") then
+        part = inst
+    else
+        local okp, pp = pcall(function() return inst.PrimaryPart end)
+        if okp and pp then part = pp end
+        if part == nil then
+            local okf, f = pcall(function()
+                return inst:FindFirstChildWhichIsA("BasePart", true)
+            end)
+            if okf then part = f end
+        end
+    end
+    if part == nil then return nil end
+    local okr, p = pcall(function() return part.Position end)
+    if okr then return p end
+    return nil
+end
+
+----------------------------------------------------------------
+-- [2.3.0/DISCOVER]  THE DISCOVERY LAYER
+--
+-- Until 2.2.0 this file's ONLY entity sources were `Players:GetPlayers()` and
+-- one viewmodel Model. `workspace:GetDescendants` appeared ZERO times in 8,583
+-- lines. An NPC, a vehicle, a mount or a moving platform was structurally
+-- invisible, so every scale number the project owns is a players-only LOWER
+-- BOUND (REPLAY_STATUS.md 3.2).
+--
+-- A SUBJECT is found by WHAT MAKES IT A SUBJECT — a Humanoid, a Bone, a
+-- VehicleSeat, a moving assembly — NEVER by where it sits in the tree. This is
+-- not a style preference. The world survey's v1.0.0 classified only Models
+-- parented directly to Workspace, found 6 rigs in a world holding 24
+-- Humanoids, and reported a confident scope multiplier of exactly 1.00x:
+-- "NPCs are free". MEASURED, and wrong. Subjects nest up to SIX levels deep
+-- (survey/results/117398147513099_1786860257.json, crossCheck
+-- .deepestSubjectDepth = 6).
+--
+-- The classifier below is the one in survey/ro3d_world_survey.luau v1.2.0,
+-- which has been run against four real games. Two deliberate differences, both
+-- because this one RECORDS instead of counting:
+--   * a vehicle's unit is its ASSEMBLY, not its nearest Model ancestor. See
+--     [2.3.0/VEHICLE].
+--   * a subject over MAX_SUBJECT_PARTS is REFUSED AND COUNTED. See the
+--     `oversize` counter, and the Brookhaven house in its comment.
+--
+-- SELF-BLINDNESS CHECK, carried from the survey because it is the reason the
+-- survey's numbers are trustworthy: the scan counts Humanoids a second,
+-- independent way and reports the difference. `stats.humanoids` vs
+-- `stats.rigsResolved` goes into the header, the meta sidecar and the debug
+-- log. Jailbreak MEASURED 38 Humanoids and 20 resolvable rigs — that gap is
+-- StreamingEnabled, and a recorder that silently recorded 20 would be lying by
+-- omission. See [2.3.0/STREAM].
+----------------------------------------------------------------
+local Subjects = {}
+
+-- uids for discovered subjects. Player UserIds are positive; VIEWMODEL_UID is
+-- -1. Subjects take -1000 and down, so no allocation can ever collide with a
+-- player, with the viewmodel, or with a /3 recording's column keys.
+local SUBJECT_UID_BASE = -1000
+local DISCOVER_CHUNK   = 2000   -- instances per yield, same as the survey
+
+-- Instances that are part of a player's Character right now. A player is
+-- ALWAYS its own entity, so nothing here may be swept into a subject: doing so
+-- would put the same part in two slot tables under two uids, and — worse —
+-- would CHANGE a vehicle's slot table the moment somebody sat in it, which is
+-- D-B, the exact defect 2.2.0 exists to fix.
+local function _playerPartSet()
+    local set, chars = {}, {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local c = p.Character
+        if c then
+            chars[c] = p
+            for _, d in ipairs(c:GetDescendants()) do
+                if d:IsA("BasePart") then set[d] = true end
             end
         end
     end
+    return set, chars
+end
+
+-- [2.3.0/VEHICLE]  Assembly grouping.
+--
+-- Roblox's `AssemblyRootPart` groups everything rigidly welded together, which
+-- is exactly the unit a vehicle or a moving platform IS. The survey used the
+-- nearest Model ancestor instead and it FRAGMENTED every car: MEASURED in
+-- Brookhaven, 32 "vehicle" subjects totalling 245 parts (7.66 mean) with names
+-- like `Seats` (2-20 parts, 0 MeshParts), `Body` (26), `LeftMotorCycle` (6).
+-- Those are sub-Models of one car, not cars. Reading them as vehicles would
+-- have imported a fleet of disembodied seat clusters.
+--
+-- IDENTITY IS KEYED ON THE SEED INSTANCE, NEVER ON AssemblyRootPart.
+-- `AssemblyRootPart` is a RUNTIME property: it changes the moment a player
+-- sits down, because the SeatWeld joins the character into the assembly and
+-- the engine re-picks the root. Keying identity on it would rename the vehicle
+-- mid-recording. The seed is the VehicleSeat (or, for a seat-less assembly,
+-- the part the scan first met), and it does not move.
+-- Returns kept, truncated, total. `total` is the TRUE size of the assembly,
+-- counted to completion even past `cap`.
+--
+-- Why total is counted rather than stopped at the cap: the first run of
+-- recorder_v2/verify_capture_layer.py caught this version reporting a
+-- 200-part subject as "129 parts" — the cap plus one — in the very message
+-- whose job is to tell a user how far over budget the thing was. A refusal
+-- that understates what it refused is a refusal nobody can act on, and on
+-- Brookhaven's real 1,567-part house it would have read as a near miss.
+-- Counting to completion is nearly free: GetConnectedParts / GetDescendants
+-- has already materialised the whole list by the time we look at it.
+local function _assemblyParts(seed, excludeSet, cap)
+    local out, seen = {}, {}
+    local total = 0
+    local ok, connected = pcall(function()
+        return seed:GetConnectedParts(true)   -- follows every rigid joint
+    end)
+    local list = (ok and type(connected) == "table") and connected or { seed }
+    -- `seed` itself is included by GetConnectedParts, but only when it has at
+    -- least one joint; add it explicitly so a lone part is still a subject.
+    if not seen[seed] and seed:IsA("BasePart") then
+        seen[seed] = true; total = 1; out[1] = seed
+    end
+    for _, p in ipairs(list) do
+        if p:IsA("BasePart") and not seen[p] and not excludeSet[p] then
+            seen[p] = true
+            total += 1
+            if #out < cap then out[#out + 1] = p end
+        end
+    end
+    return out, (total > #out), total
+end
+
+-- Classify one candidate. Returns kind, anchorModel — or nil when the thing is
+-- not a subject. `kind` is one of "rig" | "skinned" | "vehicle" | "assembly".
+-- [2.3.0/VEHICLE] — the "vehicle" verdict and its seat list are produced here.
+function Subjects.classify(inst)
+    if inst == nil then return nil end
+    local cls = inst.ClassName
+    if cls == "Humanoid" then
+        return "rig", inst.Parent
+    elseif cls == "Bone" then
+        -- A Bone's ancestor BasePart is what actually gets skinned; the Model
+        -- around it is the subject when there is one.
+        local owner = inst:FindFirstAncestorWhichIsA("BasePart")
+        if not owner then return nil end
+        return "skinned", (owner:FindFirstAncestorOfClass("Model") or owner)
+    elseif cls == "VehicleSeat" then
+        return "vehicle", inst
+    end
+    return nil
+end
+
+-- ONE full pass over the world. Runs inside a coroutine and yields every
+-- DISCOVER_CHUNK instances, so it never lands inside a sample. Returns a list
+-- of candidate descriptors and a stats table; it does NOT touch the Tracker.
+--
+-- `prevPos` maps a seed Instance -> its position at the previous pass, which is
+-- how a moving assembly is told from scenery without a second timed pass.
+--
+-- [2.4.0/SCANRADIUS]  `ctx` is optional: { origin = Vector3 | false | nil }.
+--   nil    -> read the live capture origin with _captureOrigin()
+--   Vector3-> use this origin (the offline harness injects one; headless
+--             Studio has no CurrentCamera and no LocalPlayer, so without the
+--             injection every radius arm would silently test the
+--             origin-unreadable path instead and pass for the wrong reason)
+--   false  -> force "unreadable", which is a case with its own behaviour
+function Subjects.scan(cfg, prevPos, yieldFn, ctx)
+    local kinds = cfg.SUBJECT_KINDS or "Rigs+Vehicles"
+    local wantVehicles  = kinds ~= "Rigs"
+    local wantAssemblies = kinds == "Rigs+Vehicles+Assemblies"
+    local maxParts = math.max(8, cfg.MAX_SUBJECT_PARTS or 128)
+
+    -- [2.4.0/SCANRADIUS]  THE DISTANCE GATE, and why it is the LEAVE radius.
+    --
+    -- The scan is a PRE-FILTER, not the scope decision. `Tracker:_radiusVerdict`
+    -- owns enter-at-R / leave-at-R*H, and it measures from the subject's first
+    -- LIVE PART (`_liveAnchor`) while this measures from the anchor's first
+    -- readable part — the two points can differ by the subject's own extent.
+    -- So this gate is deliberately the LOOSER of the two: admit everything
+    -- inside R*H and let the emit gate decide. A pre-filter tighter than the
+    -- rule it feeds would starve that rule, and the failure would look exactly
+    -- like the defect being fixed here.
+    local originExplicit = ctx ~= nil and ctx.origin ~= nil
+    local origin, originMode
+    if originExplicit then
+        origin = ctx.origin or nil            -- `false` means "force unreadable"
+        originMode = origin and "injected" or "none"
+    else
+        origin, originMode = _captureOrigin()
+    end
+    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
+    local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
+    local scanRadius = R * H
+
+    local playerParts, playerChars = _playerPartSet()
+    local stats = {
+        instances = 0, baseParts = 0,
+        humanoids = 0, bones = 0, vehicleSeats = 0, motor6ds = 0,
+        humanoidsNonPlayer = 0, humanoidsNoParent = 0,
+        rigsResolved = 0, rigsUnresolved = 0,
+        rigsEmpty = 0, rigsOversize = 0,
+        oversize = 0, oversizeMaxParts = 0, oversizeWorst = nil,
+        vehiclesFound = 0, assembliesFound = 0, skinnedFound = 0,
+        playerCharacters = 0, truncatedAssemblies = 0,
+        -- [2.4.0/SCANRADIUS] the radius gate reports itself, always, so a file
+        -- whose subject list looks thin says WHY on its own header.
+        radiusStuds = R, scanRadiusStuds = scanRadius,
+        originMode = originMode, originReadable = origin ~= nil,
+        anchorsFound = 0, outOfRadius = 0, rigsOutOfRadius = 0,
+        anchorPosUnknown = 0,
+        nearestRejectedStuds = nil, farthestKeptStuds = nil,
+    }
+    for _ in pairs(playerChars) do stats.playerCharacters += 1 end
+
+    local descendants
+    do
+        local ok, d = pcall(function() return workspace:GetDescendants() end)
+        if not ok or type(d) ~= "table" then
+            stats.scanFailed = true
+            return {}, stats
+        end
+        descendants = d
+    end
+
+    local anchors, seedOf = {}, {}   -- candidate model/part -> kind
+    local unanchored = {}
+    local n = 0
+    for _, d in ipairs(descendants) do
+        n += 1
+        stats.instances += 1
+        local cls = d.ClassName
+        -- ONE classifier. The counting below is bookkeeping; the VERDICT comes
+        -- from Subjects.classify so there is a single place that decides what
+        -- a subject is, and the offline harness can drive that place directly.
+        local kind, target = Subjects.classify(d)
+        if d:IsA("BasePart") then
+            stats.baseParts += 1
+            if cls == "VehicleSeat" then stats.vehicleSeats += 1 end
+            if wantAssemblies and not d.Anchored and not playerParts[d] then
+                unanchored[#unanchored + 1] = d
+            end
+        elseif cls == "Humanoid" then
+            stats.humanoids += 1
+        elseif cls == "Bone" then
+            stats.bones += 1
+        elseif cls == "Motor6D" then
+            stats.motor6ds += 1
+        end
+
+        if kind == "rig" then
+            if target == nil then
+                stats.humanoidsNoParent += 1
+            elseif playerChars[target] then
+                -- counted, but a player is never a DISCOVERED subject
+            else
+                if anchors[target] == nil then
+                    anchors[target] = "rig"
+                    stats.humanoidsNonPlayer += 1
+                end
+                seedOf[target] = target
+            end
+        elseif kind == "skinned" then
+            if target and not playerParts[target] and not playerChars[target] then
+                if anchors[target] == nil then anchors[target] = "skinned" end
+                seedOf[target] = target
+            end
+        elseif kind == "vehicle" and wantVehicles then
+            if not playerParts[target] then
+                anchors[target] = "vehicle"; seedOf[target] = target
+            end
+        end
+        if n % DISCOVER_CHUNK == 0 and yieldFn then yieldFn() end
+    end
+
+    -- Loose moving assemblies: only when asked for, and only when the thing
+    -- actually MOVED since the previous pass. Scenery welded into an assembly
+    -- is the overwhelming majority and recording it is pure cost.
+    if wantAssemblies then
+        local roots = {}
+        for _, p in ipairs(unanchored) do
+            local ok, r = pcall(function() return p.AssemblyRootPart end)
+            if ok and r and not playerParts[r] and anchors[r] == nil then
+                roots[r] = true
+            end
+        end
+        for r in pairs(roots) do
+            local was = prevPos and prevPos[r]
+            local okp, pos = pcall(function() return r.Position end)
+            if okp and pos and was and (pos - was).Magnitude > 0.15 then
+                if r:FindFirstAncestorOfClass("Model") == nil
+                   or anchors[r:FindFirstAncestorOfClass("Model")] == nil then
+                    anchors[r] = "assembly"; seedOf[r] = r
+                end
+            end
+        end
+    end
+
+    -- Turn each anchor into a concrete candidate with a real part list.
+    local out = {}
+    for a, kind in pairs(anchors) do
+        local seed = seedOf[a] or a
+        stats.anchorsFound += 1
+
+        -- [2.4.0/SCANRADIUS]  THE GATE, before the expensive part walk.
+        -- Placed here on purpose: rejecting at the anchor skips `GetDescendants`
+        -- / `GetConnectedParts` for everything outside the radius, so the cost
+        -- of the scan tracks what the shot can contain rather than the map.
+        local dist = nil
+        local admitted = true
+        if origin == nil then
+            -- HOLD, do not invent. Identical rule to _radiusVerdict's, and it
+            -- is loud: stats.originReadable is false in the header.
+        else
+            local apos = _anchorPos(a)
+            if apos == nil then
+                -- Position unknown is a DIFFERENT FACT from far away. Admit it
+                -- and count it; nil sorts last, so it can never displace a
+                -- candidate whose distance was actually measured.
+                stats.anchorPosUnknown += 1
+            else
+                dist = (apos - origin).Magnitude
+                if dist > scanRadius then admitted = false end
+            end
+        end
+        if not admitted then
+            stats.outOfRadius += 1
+            if kind == "rig" then stats.rigsOutOfRadius += 1 end
+            if stats.nearestRejectedStuds == nil
+               or dist < stats.nearestRejectedStuds then
+                stats.nearestRejectedStuds = dist
+            end
+            continue
+        end
+        if dist ~= nil and (stats.farthestKeptStuds == nil
+                            or dist > stats.farthestKeptStuds) then
+            stats.farthestKeptStuds = dist
+        end
+
+        local parts, truncated, total
+        if kind == "vehicle" or kind == "assembly" then
+            -- The ASSEMBLY is the unit. Player parts are excluded so a sat-in
+            -- vehicle keeps the slot table it was declared with.
+            parts, truncated, total =
+                _assemblyParts(seed, playerParts, maxParts + 1)
+            if truncated then stats.truncatedAssemblies += 1 end
+        else
+            parts, total = {}, 0
+            local okd, descs = pcall(function() return a:GetDescendants() end)
+            if okd and type(descs) == "table" then
+                for _, x in ipairs(descs) do
+                    if x:IsA("BasePart") and not playerParts[x] then
+                        total += 1
+                        -- Keep only up to the budget + 1 (enough to KNOW it is
+                        -- over) but keep COUNTING, so the refusal below can
+                        -- state the real size instead of the cap.
+                        if #parts <= maxParts then parts[#parts + 1] = x end
+                    end
+                end
+            end
+            if a:IsA("BasePart") and #parts == 0 then
+                parts[1] = a; total = 1
+            end
+        end
+
+        if #parts == 0 then
+            if kind == "rig" then stats.rigsEmpty += 1 end
+        elseif total > maxParts then
+            -- REFUSED AND COUNTED, never truncated into a plausible-looking
+            -- fragment. MEASURED reason, Brookhaven: `milkcupcakesuWuHouse` is
+            -- a HOUSE with a Humanoid parented inside it — 1,567 BaseParts,
+            -- 67% of everything within 1,000 studs of the camera, discovered
+            -- as a "rig" by exactly the Humanoid-anchored rule above. The
+            -- largest legitimate subject across four games was 61 parts.
+            stats.oversize += 1
+            if total > stats.oversizeMaxParts then
+                stats.oversizeMaxParts = total
+                local okn, nm = pcall(function() return a:GetFullName() end)
+                stats.oversizeWorst = okn and nm or tostring(a)
+            end
+            if kind == "rig" then stats.rigsOversize += 1 end
+        else
+            if kind == "rig" then stats.rigsResolved += 1
+            elseif kind == "vehicle" then stats.vehiclesFound += 1
+            elseif kind == "skinned" then stats.skinnedFound += 1
+            elseif kind == "assembly" then stats.assembliesFound += 1 end
+            local seats = nil
+            if kind == "vehicle" then
+                seats = {}
+                for i, p in ipairs(parts) do
+                    if p.ClassName == "VehicleSeat" or p.ClassName == "Seat" then
+                        seats[#seats + 1] = { inst = p, slot = i - 1 }
+                    end
+                end
+            end
+            local okn, full = pcall(function() return a:GetFullName() end)
+            out[#out + 1] = {
+                seed = seed, anchor = a, kind = kind,
+                parts = parts, seats = seats,
+                dist = dist,
+                name = sanitizeName(a.Name),
+                path = okn and full or tostring(a.Name),
+            }
+        end
+    end
+
+    -- [2.4.0/NEARFIRST]  ORDER THE RESULT BY DISTANCE, DETERMINISTICALLY.
+    --
+    -- `pairs(anchors)` above walks a hash table keyed on Instance POINTERS, so
+    -- until 2.4.0 the candidate order — and therefore which subjects survived
+    -- MAX_SUBJECTS — was address order, which is neither distance nor stable
+    -- between two runs of the same world. Sorting here means the cap that runs
+    -- downstream cannot discard the nearest subject even if somebody later
+    -- rewrites that cap without reading this comment.
+    -- Ties break on `path`, not on iteration order, so two passes over an
+    -- unchanged world return the identical list. A candidate with no readable
+    -- position (dist == nil) sorts LAST: unknown must never outrank measured.
+    table.sort(out, function(x, y)
+        local dx = x.dist or math.huge
+        local dy = y.dist or math.huge
+        if dx ~= dy then return dx < dy end
+        return tostring(x.path) < tostring(y.path)
+    end)
+    stats.candidates = #out
+
+    -- RECONCILIATION, not a guess. Every non-player Humanoid the world reports
+    -- must end up in exactly one bucket, and the leftover is what this client
+    -- could not resolve — almost always because the server never replicated
+    -- the character (StreamingEnabled). MEASURED, Jailbreak: 38 Humanoids,
+    -- 10 of 19 players' characters visible, 20 resolvable rigs. A recorder
+    -- that silently recorded 20 and said nothing would be lying by omission.
+    --
+    -- 2.4.0: `rigsOutOfRadius` joins the buckets. It has to — a rig refused by
+    -- the radius gate is accounted for, not unresolved, and without the term
+    -- `rigsReconcile` would read FALSE in every world with an NPC past the
+    -- boundary. A blindness detector that fires on the normal case gets
+    -- ignored, which is the same end state as not having one.
+    stats.rigsUnresolved = math.max(0,
+        stats.humanoidsNonPlayer - stats.rigsResolved
+        - stats.rigsOutOfRadius)
+    stats.rigsAccountedFor = stats.rigsResolved + stats.rigsEmpty
+                           + stats.rigsOversize + stats.rigsOutOfRadius
+    -- Loud when the buckets do not add up: an instrument that cannot detect
+    -- its own blindness is worse than no instrument.
+    stats.rigsReconcile = (stats.rigsAccountedFor == stats.humanoidsNonPlayer)
+    return out, stats
+end
+
+-- [2.4.0/NEARFIRST]  THE SUBJECT CAP, ORDERED BY DISTANCE.
+--
+-- THE DEFECT THIS REPLACES, MEASURED (REPLAY_STATUS.md 3.11): `applyDiscovery`
+-- walked `ipairs(cands)` where `cands` came out of `pairs(anchors)` — hash
+-- order over Instance pointers — and cut at MAX_SUBJECTS. In a probe world
+-- with 4 NPCs at ~50 studs and 60 at ~5,000, MAX_SUBJECTS=4, the recorder
+-- tracked and DECLARED four subjects 5,000 studs away and recorded NONE of the
+-- four next to the camera, identically on three consecutive runs. The
+-- MAX_SUBJECTS setting text has said "the nearest win" since 2.3.0. It did not
+-- describe the code. A cap that discards the nearest subject is worse than no
+-- cap, because it is silent and it looks like a policy.
+--
+-- Three rules, in this order:
+--   1. ALREADY TRACKED WINS. A subject with a live entry keeps its place
+--      regardless of the cap. Evicting it would retire the entry, and scope is
+--      explicitly NOT a lifecycle event (same-slot-on-return, [2.3.0/RADIUS]).
+--      It still CONSUMES budget, so no NEWCOMER is admitted while tracked
+--      subjects have filled it.
+--      *** MAX_SUBJECTS IS A CEILING ON NEWCOMERS, NOT ON THE ADMITTED SET.
+--      This comment said "the cap remains a real ceiling" and that is false.
+--      MEASURED 2026-08-17 by running THIS function, extracted by text, in a
+--      Lua VM: MAX_SUBJECTS=3 with 5 tracked candidates admits 5; MAX=64 with
+--      70 tracked admits 70; MAX=0 with 4 tracked admits 4. Pass 1 below has
+--      no `n < maxSubjects` test, by design — adding one would evict, and
+--      evicting is the thing rule 1 exists to forbid.
+--      REJECTED, and why: making the cap absolute by refusing tracked
+--      subjects. It would retire live entries on a budget event, which breaks
+--      same-slot-on-return and hands the importer two armatures for one NPC —
+--      a worse defect than exceeding a soft cap. The number the user sets
+--      therefore bounds how many subjects can START being tracked at once, and
+--      the admitted set falls back to it as subjects leave. Anything reading
+--      MAX_SUBJECTS as a hard memory or frame-time bound is reading it wrong,
+--      which is why this now says so instead of the opposite.
+--   2. OUTSIDE THE ENTER RADIUS AND NOT YET TRACKED -> DEFERRED, not declared.
+--      `Subjects.scan` admits out to R*H so a tracked subject in the hysteresis
+--      band stays a candidate; a NEW one is only worth an `#E`/`#P`/`#J` and an
+--      asset enqueue once it is genuinely in scope. This also closes 3.14 —
+--      a subject can no longer be declared and then sit at zero columns with
+--      nothing in the stream saying why, because it is not declared until the
+--      tick it enters.
+--   3. OTHERWISE NEAREST FIRST, until MAX_SUBJECTS.
+--
+-- Refusals are COUNTED and the nearest one's distance is kept, so the debug
+-- log and `#H` can say "I refused something 45 studs away" instead of going
+-- quiet. Pure function of its arguments: the offline harness drives this
+-- exact function rather than a copy of the rule.
+function Subjects.rank(cands, cfg, isTracked)
+    local maxSubjects = math.max(0, cfg.MAX_SUBJECTS or 64)
+    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
+    local ordered = {}
+    for i, c in ipairs(cands) do ordered[i] = c end
+    -- Re-sorted here even though Subjects.scan already sorted. It is O(n log n)
+    -- on a list of tens and it makes the guarantee LOCAL: this function cannot
+    -- be made to discard the nearest subject by a change somewhere else.
+    table.sort(ordered, function(x, y)
+        local dx = x.dist or math.huge
+        local dy = y.dist or math.huge
+        if dx ~= dy then return dx < dy end
+        return tostring(x.path) < tostring(y.path)
+    end)
+    local admit = {}
+    local stats = {
+        considered = #ordered, admitted = 0, capped = 0, deferred = 0,
+        tracked = 0, maxSubjects = maxSubjects, enterRadiusStuds = R,
+        cappedNearestStuds = nil, admittedFarthestStuds = nil,
+        deferredNearestStuds = nil,
+    }
+    -- TWO PASSES, and the order is the whole point.
+    --
+    -- Pass 1 reserves budget for candidates that ALREADY HAVE AN ENTRY. They
+    -- cannot be refused: refusing one would mean retiring it, and scope is not
+    -- a lifecycle event ([2.3.0/RADIUS], same-slot-on-return). Counting them
+    -- first is what makes the cap MEAN something for newcomers — a single pass
+    -- in distance order admits a nearer newcomer and THEN admits the
+    -- unevictable tracked subject on top of it, so the budget the user set is
+    -- spent on an arrival that a subject already in the file then exceeds.
+    -- It does NOT make the cap absolute: `n` starts at the tracked count and
+    -- there is deliberately no `n < maxSubjects` test in pass 1, so the
+    -- admitted set can exceed maxSubjects by exactly the number of tracked
+    -- subjects over it. See rule 1 above for the measurement and for the
+    -- alternative that was rejected.
+    -- MEASURED by verify_capture_layer.py ARM 9 on the single-pass version:
+    -- MAX_SUBJECTS=1 with one tracked subject at 250 studs and one newcomer at
+    -- 5 admitted BOTH.
+    --
+    -- The consequence is stated rather than hidden: a farther tracked subject
+    -- CAN lock out a nearer newcomer, and there is no way around that which
+    -- does not break identity. So the newcomer is counted into `capped` with
+    -- its distance, and `Tracker:applyDiscovery` prints it.
+    local n = 0
+    local newcomers = {}
+    for _, c in ipairs(ordered) do
+        local known = isTracked ~= nil and isTracked(c) or false
+        if known then
+            n += 1
+            stats.tracked += 1
+            admit[#admit + 1] = c
+        else
+            newcomers[#newcomers + 1] = c
+        end
+    end
+    for _, c in ipairs(newcomers) do
+        if c.dist ~= nil and c.dist > R then
+            stats.deferred += 1
+            if stats.deferredNearestStuds == nil
+               or c.dist < stats.deferredNearestStuds then
+                stats.deferredNearestStuds = c.dist
+            end
+        elseif n >= maxSubjects then
+            stats.capped += 1
+            if c.dist ~= nil and (stats.cappedNearestStuds == nil
+                                  or c.dist < stats.cappedNearestStuds) then
+                stats.cappedNearestStuds = c.dist
+            end
+        else
+            n += 1
+            admit[#admit + 1] = c
+        end
+    end
+    stats.admitted = #admit
+    for _, c in ipairs(admit) do
+        if c.dist ~= nil and (stats.admittedFarthestStuds == nil
+                              or c.dist > stats.admittedFarthestStuds) then
+            stats.admittedFarthestStuds = c.dist
+        end
+    end
+    return admit, stats
+end
+
+-- Build the rig payload for a discovered subject. Deliberately the same shape
+-- `captureRig` returns, so every downstream consumer (declarations, spans,
+-- rigData, the importer) treats a subject exactly like a player.
+function Subjects.captureRig(cand, uid)
+    local rig = {
+        userId      = uid,
+        name        = cand.name,
+        displayName = cand.name,
+        rigType     = (cand.kind == "vehicle" and "Vehicle")
+                   or (cand.kind == "skinned" and "Skinned")
+                   or (cand.kind == "assembly" and "Assembly")
+                   or "NPC",
+        subjectKind = cand.kind,
+        parts       = {},
+        joints      = {},
+        sourcePath  = cand.path,
+    }
+    local refs, used = {}, {}
+    local function uniqueName(raw)
+        local nm = sanitizeName(raw)
+        local c, i = nm, 1
+        while used[c] do i = i + 1; c = nm .. "_" .. i end
+        used[c] = true
+        return c
+    end
+    for _, p in ipairs(cand.parts) do
+        local nm = uniqueName(p.Name)
+        rig.parts[#rig.parts + 1] = partInfo(p, nm)
+        refs[#refs + 1] = { name = nm, inst = p }
+    end
+    -- Joints are captured for the SIDECAR only. No joint POSE is written to
+    -- any frame in ROCORDER/4 — see the jointPoses hole in CAPTURE_LAYER.md 6.
+    local jointRoot = (cand.anchor:IsA("Model") and cand.anchor) or nil
+    if jointRoot then
+        rig.joints = collectJoints(jointRoot, refs, nil, uid)
+    end
     return rig, refs
+end
+
+-- [2.3.0/STREAM]  What the client could actually SEE when this file was made.
+--
+-- A client-side recorder cannot record what the server never replicated, and
+-- until now nothing on disk said whether that had happened. MEASURED in
+-- Jailbreak (survey/results/606849621_1786860511.json): StreamingEnabled is
+-- true, the server holds 19 players, the client sees 10 characters, the world
+-- reports 38 Humanoids and only 20 rigs resolve. Every parts-per-frame number
+-- taken in that game is therefore a statement about the CLIENT, not the game,
+-- and the file has to say so or the next reader will not know.
+--
+-- Written into the .rec header (`streaming`), into .meta.json, and echoed to
+-- the debug log at Start. `scanStats` is the most recent Subjects.scan result,
+-- or nil when discovery is off.
+-- [2.4.1/STREAMHONEST]  The client's graphics quality, stamped not adjusted.
+-- Same honesty rule as the streaming properties: every key is present, and an
+-- unreadable one says so.  Reads copied from the probe that was actually run in
+-- a live Jailbreak client (RO3D Bundle/evidence/probes/probe_streaming.luau
+-- :336-339), so these are the accessors MEASURED to work there, not guesses.
+--
+-- Declared here, above its first use, ON PURPOSE: a `local` referenced from a
+-- function defined earlier in the file is a plain global read and would be nil
+-- at call time, which is precisely the "code that is right, wrapped in
+-- bookkeeping that is wrong" shape this project keeps paying for.
+local STREAM_UNREADABLE = "unreadable-from-client"
+local function _clientGraphics()
+    local function g(fn, fallback)
+        local ok, v = pcall(fn)
+        if ok and v ~= nil then return v end
+        return fallback
+    end
+    local ugs = g(function()
+        return UserSettings():GetService("UserGameSettings") end, nil)
+    if not ugs then
+        return { available = false, note = "UserGameSettings not reachable" }
+    end
+    local saved = tostring(g(function()
+        return ugs.SavedQualityLevel end, STREAM_UNREADABLE))
+    return {
+        available           = true,
+        savedQualityLevel   = saved,
+        graphicsQualityLevel = g(function()
+            return ugs.GraphicsQualityLevel end, STREAM_UNREADABLE),
+        isUsingAutoQuality  = (saved:find("Automatic") ~= nil),
+        masterQualityRender = tostring(g(function()
+            return settings().Rendering.QualityLevel end, STREAM_UNREADABLE)),
+        note = "T2-25: this gates streaming distance, so it bounds how much of "
+            .. "the world is in this file. RECORDED, NEVER CHANGED (D-7).",
+    }
+end
+
+-- [2.4.1/STREAMHONEST]  AN UNREADABLE PROPERTY MUST SAY SO, NOT VANISH.
+--
+-- The block above was true of the CODE and false of the OUTPUT on exactly the
+-- games it was written for. MEASURED, off the real Jailbreak client capture
+-- (RO3D Bundle/evidence/probe-output/RO3D_streaming_606849621.json, one jobId,
+-- 9 passes): `StreamingEnabled` reads `true` in 9 of 9, and
+-- `StreamingTargetRadius`, `StreamingMinRadius`, `StreamingIntegrityMode` and
+-- `StreamOutBehavior` read **`err` in 9 of 9** — they are not exposed to a
+-- client VM at all (RO3D TEST_RESULTS.md, three independent passes, same
+-- verdict). The old fallbacks were `nil` and `""`, so on a streaming game two
+-- of those keys DISAPPEARED from the JSON entirely and two arrived empty, and
+-- a reader of `.meta.json` could not tell "this client cannot read it" from
+-- "the recorder did not record it" from "streaming is off". A missing field is
+-- not a report. Every key is now always present and says which of the three it
+-- is.
+--
+-- The same block also stamps the CLIENT GRAPHICS QUALITY, and that is not a
+-- decoration: T2-25 measured that quality gates streaming distance, so it is an
+-- upstream cause of how much of the world this file contains. MEASURED in the
+-- SAME Jailbreak session: quality changed mid-session, `GraphicsQualityLevel`
+-- 3 -> 21 (`SavedQualitySetting.QualityLevel1` -> `QualityLevel10`) between
+-- clock 720 s and 2628 s, while the client's BasePart census over the session
+-- ranged 14,450 to 38,905. Before this change the string "quality" appeared
+-- ZERO times in this file, so nothing on disk recorded the setting that moved.
+-- Per D-7 the recorder WARNS and never changes it.
+-- (`STREAM_UNREADABLE` is declared above `_clientGraphics`, its first use.)
+local function _streamingReport(scanStats)
+    local function g(fn, fallback)
+        local ok, v = pcall(fn)
+        if ok and v ~= nil then return v end
+        return fallback
+    end
+    local players = g(function() return Players:GetPlayers() end, {})
+    local charsVisible, rootsVisible = 0, 0
+    for _, p in ipairs(players) do
+        local c = p.Character
+        if c then
+            charsVisible += 1
+            if c:FindFirstChild("HumanoidRootPart") then rootsVisible += 1 end
+        end
+    end
+    local rep = {
+        enabled        = g(function() return workspace.StreamingEnabled end,
+                           STREAM_UNREADABLE),
+        targetRadius   = g(function() return workspace.StreamingTargetRadius end,
+                           STREAM_UNREADABLE),
+        minRadius      = g(function() return workspace.StreamingMinRadius end,
+                           STREAM_UNREADABLE),
+        integrityMode  = tostring(g(function()
+            return workspace.StreamingIntegrityMode end, STREAM_UNREADABLE)),
+        pauseMode      = tostring(g(function()
+            return workspace.StreamOutBehavior end, STREAM_UNREADABLE)),
+        playersInServer   = #players,
+        charactersVisible = charsVisible,
+        rootPartsVisible  = rootsVisible,
+        -- [2.4.1/STREAMHONEST] the client setting that gates streaming distance
+        -- (T2-25).  Reported, never changed — D-7.
+        graphics = _clientGraphics(),
+    }
+    if scanStats then
+        rep.humanoidsInWorld    = scanStats.humanoids
+        rep.humanoidsNonPlayer  = scanStats.humanoidsNonPlayer
+        rep.rigsResolved        = scanStats.rigsResolved
+        rep.rigsUnresolved      = scanStats.rigsUnresolved
+        rep.rigsEmpty           = scanStats.rigsEmpty
+        rep.rigsOversize        = scanStats.rigsOversize
+        rep.rigsReconcile       = scanStats.rigsReconcile
+        rep.oversizeMaxParts    = scanStats.oversizeMaxParts
+        rep.oversizeWorst       = scanStats.oversizeWorst
+        -- [2.4.0/SCANRADIUS] the radius gate's own numbers travel with the
+        -- streaming numbers, because a reader asking "why so few subjects?"
+        -- has exactly two candidate answers and needs both to tell them apart:
+        -- the server did not replicate it, or the radius refused it.
+        rep.radiusStuds          = scanStats.radiusStuds
+        rep.scanRadiusStuds      = scanStats.scanRadiusStuds
+        rep.originMode           = scanStats.originMode
+        rep.originReadable       = scanStats.originReadable
+        rep.anchorsFound         = scanStats.anchorsFound
+        rep.candidatesInRadius   = scanStats.candidates
+        rep.refusedOutOfRadius   = scanStats.outOfRadius
+        rep.rigsOutOfRadius      = scanStats.rigsOutOfRadius
+        rep.anchorPosUnknown     = scanStats.anchorPosUnknown
+        rep.nearestRejectedStuds = scanStats.nearestRejectedStuds
+        rep.farthestKeptStuds    = scanStats.farthestKeptStuds
+    end
+    rep.meaning = "playersInServer vs charactersVisible, and humanoidsNonPlayer "
+        .. "vs rigsResolved, are the two honest measures of what this CLIENT "
+        .. "could see. A gap is not a recorder defect — it is the server not "
+        .. "replicating, and it bounds every count taken from this file."
+    return rep
 end
 
 ----------------------------------------------------------------
@@ -2982,13 +5135,341 @@ function Tracker.new()
         tracked  = {},
         pending  = {},
         currentT = 0,
+        -- ------------------------------------------------------------------
+        -- [2.2.0/REVID]  REVISION LEDGER (the D-A / D-B / D2 fix)
+        --
+        -- The revision counter used to live ONLY on the entry object, so any
+        -- path that did `self.tracked[uid] = nil` destroyed it and the next
+        -- ensure* rebuilt the entity at rev 0 — a DIFFERENT slot table under
+        -- an ALREADY-USED (uid, rev) key. MEASURED on the first ever live /4
+        -- recording (2026-08-16_02-42-41__matchmaking__session):
+        --   t=0.111  viewmodel detected at Players…ViewModelRoot   (8 parts)
+        --   t=2.062  STATIC verdict -> self.tracked[VIEWMODEL_UID] = nil
+        --   t=2.128  viewmodel detected at Workspace.ViewModels.FirstPerson
+        --            (27 parts), debug log says "life 1 started" AGAIN
+        -- and in the .rec: `#E u=-1 r=0` twice, no `#C` between them, and a
+        -- second `#P u=-1 r=0 f=0` carrying 27 parts that SUPERSEDED slots
+        -- 0..7 of the first. Slots 5/6/7 changed meaning inside one revision
+        -- (LeftArmWrapped->Camera, RightArmWrapped->MeshPart, Camera->
+        -- MeshPart_2) = D-B, and the slot table grew 8 -> 27 while the frame
+        -- marked all 27 "unchanged" = D-A. 1567 of 1628 frames were
+        -- undecodable. ONE root cause, two symptoms.
+        --
+        -- revLedger  uid -> the NEXT revision id this uid may open. Survives
+        --            entry destruction, so a rebuilt entity never reuses a
+        --            revision id and a slot table is immutable within (u,r).
+        -- pendingClose  {u,r,t} records queued for `#C`. Queued HERE and not
+        --            on the entry, because the entry is exactly the thing
+        --            that gets destroyed — a close queued on it never drains.
+        -- ------------------------------------------------------------------
+        revLedger    = {},
+        pendingClose = {},
+        -- uid -> { uid, name, displayName, lives = { life, … } } for entities
+        -- whose entry has been destroyed. rigData merges these so the sidecar
+        -- describes EVERY revision the stream declared, not only the live ones.
+        retired      = {},
         -- one-shot gate for the viewmodel scan diagnostic; fires once per
         -- Tracker (i.e. once per loader execute) when detection fails.
         _vmDiagGate = { done = false },
+        -- ------------------------------------------------------------------
+        -- 2.3.0 DISCOVERY / RADIUS state.
+        --
+        -- subjectUid  seed Instance -> uid. THE reason a subject that leaves
+        --             the capture radius and comes back lands in the SAME
+        --             slot: nothing about scope touches this map, so the uid,
+        --             the revision and the slot table all survive dormancy.
+        --             Only the seed being destroyed retires the entry.
+        -- annot       queued ANNOTATION records (#R presence transitions, #O
+        --             seat occupancy). On the tracker, not on the entry, for
+        --             the same reason pendingClose is: the entry is the thing
+        --             that gets destroyed.
+        -- ------------------------------------------------------------------
+        subjectUid     = {},
+        subjectNextUid = SUBJECT_UID_BASE,
+        annot          = {},
+        seedPos        = {},   -- seed -> position at the previous scan
+        scanStats      = nil,
+        scanBusy       = false,
+        scanAt         = 0,
+        scanMs         = 0,
+        scanCount      = 0,
+        subjectsSeen   = 0,
+        subjectsCapped = 0,
+        -- [2.4.0/NEARFIRST] candidates inside the SCAN radius but outside the
+        -- ENTER radius and not yet tracked. They are not declared, and the
+        -- count is what stops that from being silent.
+        subjectsDeferred = 0,
+        rankStats      = nil,
+        originMode     = nil,
+        originUnreadableTicks = 0,
     }, Tracker)
 end
 
-function Tracker:reset() self.tracked = {} end
+-- `reset` drops every entry. It must go through the ledger like every other
+-- teardown or the next capture reuses live revision ids.
+function Tracker:reset()
+    for _, e in pairs(self.tracked) do
+        self.revLedger[e.uid] = (e.rev or 0) + 1
+    end
+    self.tracked = {}
+    self.retired = {}
+    table.clear(self.pendingClose)
+end
+
+-- [2.2.0/REVID] The revision id a FRESH entry for `uid` must open on. 0 the
+-- first time, and strictly monotonic thereafter no matter how the previous
+-- entry died.
+function Tracker:_openRev(uid)
+    local r = self.revLedger[uid] or 0
+    self.revLedger[uid] = r + 1
+    return r
+end
+
+-- [2.2.0/REVID] THE ONLY sanctioned way for an entry to leave `self.tracked`.
+-- Queues the `#C` for the revision it was on and advances the ledger, so the
+-- stream always says "this revision ended" and the id is never handed out
+-- twice. `reason` is for the debug log only.
+function Tracker:_retireEntry(uid, closeT, reason, debugLog)
+    local e = self.tracked[uid]
+    if not e then return false end
+    local r = e.rev or 0
+    -- The stream DECLARED this revision (#E/#P/#J), so the .rig.json must
+    -- describe it or the importer holds frame columns it cannot build parts
+    -- for. The dying entry's lifeHistory used to be destroyed with the entry,
+    -- which is why the first live recording's sidecar has no trace of the
+    -- 8-slot storage-template viewmodel that occupies its first 61 frames.
+    -- Carried on the TRACKER, for the same reason the close queue is.
+    local keep = self.retired[uid]
+    if not keep then keep = { lives = {} }; self.retired[uid] = keep end
+    keep.uid          = uid
+    keep.name         = e.rig and e.rig.name
+    keep.displayName  = e.displayName
+    keep.kind         = e.subjectKind
+                        or (e.isViewmodel and "viewmodel" or "player")
+    keep.lastSeenClock = e.lastSeenClock or keep.lastSeenClock
+    for _, life in ipairs(e.lifeHistory or {}) do
+        keep.lives[#keep.lives + 1] = life
+    end
+    keep.lives[#keep.lives + 1] = {
+        rev             = r,
+        fromT           = math.max(0, e.lifeFromT or 0),
+        toT             = math.max(0, closeT or self.currentT or 0),
+        rigType         = e.rig and e.rig.rigType,
+        parts           = e.rig and e.rig.parts,
+        partSpans       = self:_spansSnapshot(e, closeT or self.currentT or 0),
+        joints          = e.rig and e.rig.joints,
+        clothing        = e.rig and e.rig.clothing,
+        characterMeshes = e.rig and e.rig.characterMeshes,
+        externalParts   = e.rig and e.rig.externalParts,
+        bindPose        = e.rig and e.rig.bindPose,
+        isViewmodel     = e.isViewmodel,
+        sourcePath      = e.rig and e.rig.sourcePath,
+        retiredBecause  = reason,
+    }
+    -- Only close a revision the stream actually OPENED. `e.declared` is set by
+    -- drainDeclarations when the `#E` is written; if the entry dies before its
+    -- first drain there is nothing in the file to close, and emitting `#C` for
+    -- a (u,r) that has no `#E` would be a dangling record a reader has to
+    -- guess about. The ledger still advances either way — the id is burned.
+    if e.declared then
+        self.pendingClose[#self.pendingClose + 1] =
+            { u = uid, r = r, t = math.max(0, closeT or self.currentT or 0) }
+    end
+    self.revLedger[uid] = r + 1
+    self.tracked[uid] = nil
+    if debugLog then
+        debugLog(fmt("uid=%d revision %d RETIRED at t=%.2fs (%s) — #C queued, "
+            .. "next revision for this uid is %d",
+            uid, r, closeT or self.currentT or 0, reason or "?", r + 1))
+    end
+    return true
+end
+
+-- Queue one ANNOTATION record. Annotations are diagnostic: a reader that drops
+-- every one of them still decodes every frame correctly. See the record table
+-- at the top of this file for why that distinction is load-bearing.
+function Tracker:_annot(tag, obj)
+    self.annot[#self.annot + 1] = { tag = tag, obj = obj }
+end
+
+-- The part a subject's distance is measured from. Re-points to the first live
+-- ref when the previous anchor is destroyed or streamed out — WITHOUT that,
+-- one dead anchor part froze the whole subject's scope verdict forever, and
+-- the subject would sit at its last pose for the rest of the recording. Nil
+-- means the subject has no live part at all, which is a different fact and is
+-- handled by the caller.
+function Tracker:_liveAnchor(entry)
+    local a = entry.scopeAnchor
+    if a and a.Parent then return a end
+    for _, r in ipairs(entry.refs or {}) do
+        if r.inst and r.inst.Parent then
+            entry.scopeAnchor = r.inst
+            return r.inst
+        end
+    end
+    if entry.seed and entry.seed.Parent and entry.seed:IsA("BasePart") then
+        entry.scopeAnchor = entry.seed
+        return entry.seed
+    end
+    return nil
+end
+
+-- [2.3.0/RADIUS]  THE RADIUS RULE, WITH HYSTERESIS.
+--
+-- Record what is within CAPTURE_RADIUS of the capture origin; stop recording a
+-- subject when it leaves. Three things this has to get right, and every one of
+-- them is a real failure mode rather than a nicety:
+--
+--  1. HYSTERESIS. Enter at R, leave at R * RADIUS_HYSTERESIS (1.2 -> 360 studs
+--     at the 300 default). Without the gap a subject standing on the boundary
+--     flips its presence bitmap on every tick, which costs a full row every
+--     time and litters the sidecar with one-tick spans.
+--  2. SAME SLOT ON RETURN. Scope is NOT a lifecycle event. Leaving does not
+--     retire the entry, does not roll the revision and does not touch the slot
+--     table — `Tracker.subjectUid` is keyed on the seed Instance and survives.
+--     If leaving retired the entry, one NPC that walked out and back would
+--     import as two (then three) armatures.
+--  3. NO INTERPOLATION ACROSS THE GAP. Handled by the mechanism that already
+--     exists rather than a parallel one: on exit every slot is marked lost, so
+--     `_updateSpan` CLOSES its presence span and `_entityRecord`'s rule 2
+--     (`entry.partLost[i] ~= false`) forces a full pose for every slot on
+--     return. A CONSUMER therefore sees a gap, not a 30-second tween across
+--     the map. The `#R` record states the gap in the stream as well, so a
+--     reader never has to INFER it by diffing which uids appear per frame —
+--     inference is what this project keeps getting wrong.
+--
+--     CORRECTED IN 2.3.2. Through 2.3.1 this read "THE IMPORTER therefore sees
+--     a closed span and a keyed-off visibility window" — a claim about a
+--     different component, asserted from inside this one, which is this
+--     project's named failure mode. It was wrong twice over:
+--       * the Blender importer READS ROCORDER/3 ONLY and refuses a /4 file
+--         outright (blender_addon: READS_REC_FORMAT = "ROCORDER/3"), so it
+--         never sees this stream. The bridge is recorder_v2/v4_to_v3.py.
+--       * through that bridge the WHOLE-ENTITY gap did survive — :snapshot
+--         omits an out-of-scope subject's chunk entirely, so it never reaches
+--         the converter's entity list, and that half of the claim held. But
+--         PARTIAL presence did not: the converter ignored the presence bitmap
+--         and wrote a pose for every declared slot, inventing the identity
+--         pose — position (0,0,0), the WORLD ORIGIN — for any slot that had
+--         never been posed. MEASURED on the two real recordings: 27 and
+--         76,560 such poses.
+--     The converter is fixed and is now gated by
+--     recorder_v2/verify_presence_bridge.py (19 arms, every one measured from
+--     file bytes rather than from the converter's own report). NOTHING IN THIS
+--     FILE CHANGED as a result — the recorder was already correct. What
+--     changed is that the sentence above no longer asserts something about a
+--     neighbour nobody had checked. Reasoning in CAPTURE_LAYER.md 3; working
+--     notes in evidence/replay/blender/results/GAP_FINDINGS.md.
+--
+-- Returns `true` when the entity should emit columns this tick.
+function Tracker:_radiusVerdict(entry, origin, cfg, debugLog)
+    -- PLAYERS AND THE VIEWMODEL ARE NEVER RADIUS-CULLED. The user's rule, and
+    -- it is also the only one that survives contact with a shot: the subject
+    -- of a replay is the people in it.
+    if not entry.isSubject then return true end
+    if origin == nil then
+        -- Capture origin unreadable (no camera, no local character). HOLD the
+        -- current verdict rather than inventing one, and count it — a silent
+        -- fallback here would quietly change what the file contains.
+        self.originUnreadableTicks += 1
+        return entry.inScope ~= false
+    end
+    local anchor = self:_liveAnchor(entry)
+    if anchor == nil then return entry.inScope ~= false end
+    local okp, pos = pcall(function() return anchor.Position end)
+    if not okp or pos == nil then return entry.inScope ~= false end
+
+    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
+    local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
+    local d = (pos - origin).Magnitude
+    local was = entry.inScope ~= false
+    local now = was and (d <= R * H) or (d <= R)
+    if now ~= was then
+        self:_setScope(entry, now, d, "radius", debugLog)
+    end
+    entry.lastDist = d
+    return now
+end
+
+-- Apply a scope transition. `enter` true = came into capture scope.
+function Tracker:_setScope(entry, enter, dist, why, debugLog)
+    entry.inScope = enter
+    local t = math.max(0, self.currentT or 0)
+    if not enter then
+        -- Close every presence span and force the next emitted frame to spell
+        -- every slot out in full. `partLost` is the SAME state `_entityRecord`
+        -- reads for rule 2, so there is exactly one mechanism here, not two.
+        for i = 1, #(entry.refs or {}) do
+            if entry.partLost[i] ~= true then
+                self:_updateSpan(entry, i, true)
+                entry.partLost[i] = true
+            end
+        end
+        entry.scopeExits = (entry.scopeExits or 0) + 1
+    else
+        entry.scopeEnters = (entry.scopeEnters or 0) + 1
+    end
+    self:_annot("R", {
+        u = entry.uid, r = entry.rev or 0, t = t,
+        i = enter and true or false,
+        d = dist and (math.floor(dist * 100 + 0.5) / 100) or nil,
+        w = why,
+    })
+    if debugLog then
+        debugLog(fmt("uid=%d %s capture scope at t=%.2fs (%s%s)", entry.uid,
+            enter and "ENTERED" or "LEFT", t, why,
+            dist and fmt(", d=%.1f studs", dist) or ""))
+    end
+end
+
+-- Seat occupancy, for vehicles. Cheap (one property read per seat) and run on
+-- the same tick as the pose sample so the transition time is the frame time.
+--
+-- WHAT HAPPENS WHEN A PLAYER SITS IN A VEHICLE — decided, and this is the
+-- reasoning, because it is the question the shape of the format turns on:
+-- the player STAYS ITS OWN ENTITY, recorded in world space, and is NOT
+-- absorbed into the vehicle's slot table. `#O` states the relationship and
+-- the importer may parent later if it wants to.
+--   * Absorbing would CHANGE a vehicle's slot table mid-revision, because
+--     SeatWeld joins the character into the assembly. That is D-B — the exact
+--     defect 2.2.0 exists to fix — reintroduced deliberately.
+--   * D-3 settled that v1 is world space, so parenting buys nothing now and
+--     is a reversible per-entity EDIT op later.
+--   * The rejected alternative was "record the vehicle relative to the driver
+--     while occupied". It halves the bytes and makes the whole clip
+--     undecodable if the driver's rows are ever culled by the radius rule.
+function Tracker:_seatWatch(entry, debugLog)
+    local seats = entry.seats
+    if not seats then return end
+    for _, s in ipairs(seats) do
+        local inst = s.inst
+        local occ = nil
+        if inst and inst.Parent then
+            local ok, h = pcall(function() return inst.Occupant end)
+            if ok then occ = h end
+        end
+        if occ ~= s.last then
+            s.last = occ
+            local pid = nil
+            if occ and occ.Parent then
+                local ok, pl = pcall(function()
+                    return Players:GetPlayerFromCharacter(occ.Parent)
+                end)
+                if ok and pl then pid = pl.UserId end
+            end
+            self:_annot("O", {
+                u = entry.uid, r = entry.rev or 0,
+                t = math.max(0, self.currentT or 0),
+                p = pid, s = s.slot, i = occ ~= nil,
+            })
+            if debugLog then
+                debugLog(fmt("uid=%d seat slot[%d] %s (occupant uid=%s)",
+                    entry.uid, s.slot, occ and "OCCUPIED" or "VACATED",
+                    tostring(pid)))
+            end
+        end
+    end
+end
 
 function Tracker:_makeEncoder(posPrec, rotPrec)
     local posFmt = "%." .. posPrec .. "f"
@@ -3030,9 +5511,17 @@ function Tracker:_appendNewParts(entry, char, encode, debugLog)
             entry.refs[idx] = { name = nm, inst = desc }
             entry.rig.parts[idx] = info
             entry.last[idx] = encode(desc.CFrame)
+            -- ROCORDER/4: a new slot must be DECLARED in the stream before any
+            -- frame references it, and it must be declared as belonging to the
+            -- CURRENT revision. `entry.slotOf` is keyed on the live Instance,
+            -- never on the name — that is the whole of fix 1: a part can only
+            -- ever be APPENDED to a revision's slot table, so no part
+            -- appearing or disappearing can shift a slot that already exists.
+            entry.slotOf[desc] = idx
+            entry.declSlots[idx] = true
             added += 1
             if debugLog then
-                debugLog(fmt("uid=%d part[%d] %s ATTACHED mid-recording (%s)",
+                debugLog(fmt("uid=%d slot[%d] %s ATTACHED mid-recording (%s)",
                     entry.uid, idx - 1, nm, info.shape or "?"))
             end
             if EXTRACT_OK then
@@ -3040,7 +5529,115 @@ function Tracker:_appendNewParts(entry, char, encode, debugLog)
             end
         end
     end
+    if added > 0 then
+        -- The joint graph is keyed on slot index, so appending slots can make
+        -- previously-unresolvable (-1) endpoints resolvable. Re-collect and
+        -- re-declare; a later #J for the same (u,r) supersedes the earlier one.
+        entry.rig.joints = collectJoints(char, entry.refs, debugLog, entry.uid)
+        entry.declJoints = true
+    end
     return added
+end
+
+-- ---------------------------------------------------------------------------
+-- [2.4.3/JOINTRETRY]  A LIFE MUST NOT BE SEALED WITH A BODY AND NO SKELETON.
+--
+-- MEASURED on a delivered artifact, by decoding it — `rivGAP300.rig.json`,
+-- 66 players, 422 revisions: SIX revisions declare all sixteen R15 body part
+-- names and ZERO joints (uid 4990658084 rev 2, uid 1182978458 revs 7/8/10,
+-- uid 7663727202 rev 21, uid 5155451383 rev 16 — 1-based). Every one of the
+-- six is a RESPAWN life; not one is a first life. Every one reports
+-- rigType="Custom" while carrying the full R15 name set, which is the same
+-- symptom seen from the other side: `captureRig` reads
+-- `humanoid.RigType` and the Motor6Ds at the same moment, and on those six it
+-- read the character before either existed.
+--
+-- WHY ONLY RESPAWNS. `Tracker:ensure` has a readiness gate — it refuses to
+-- capture until a HumanoidRootPart AND a Motor6D exist (2 s grace for
+-- genuinely jointless models). `Tracker:_rebuildRefs`, the respawn path, calls
+-- `captureRig` the instant `player.Character` changes identity, with no gate
+-- at all. Roblox hands over the new Character before it is assembled, so the
+-- rig is snapshotted parts-first and the joint graph is empty.
+--
+-- WHY NOTHING REPAIRED IT LATER. The only later `collectJoints` call is inside
+-- `_appendNewParts`, and it is guarded by `added > 0`. A respawn captures all
+-- thirty parts in one go, so the next second's rescan finds nothing new,
+-- `added` is 0, and the empty joint graph is never revisited. It is then
+-- sealed into `lifeHistory` by the NEXT respawn and written to the sidecar.
+--
+-- WHAT IT COSTS DOWNSTREAM: the importer parents bones through the joint list.
+-- A revision with 15 body parts and no joints imports as fifteen PARENTLESS
+-- bones — a life with no skeleton to pose, retarget, or resolve a parent
+-- against — and the merge key that collapse compares includes the merged
+-- parent, so those parts also cannot share an object with the identical parts
+-- of the neighbouring life. The retracted "15 objects never return" claim in
+-- REPLAY_STATUS §3.15 was this defect misread through Blender's object names.
+--
+-- THE RETRY. On the rescan throttle the tracker already runs (~1 Hz), a life
+-- whose joint graph is EMPTY re-collects. Three things bound it so it cannot
+-- become a per-second tree walk:
+--   * it returns immediately once `#joints > 0` — the common case never pays;
+--   * a cheap `FindFirstChildWhichIsA("Motor6D", true)` probe runs before the
+--     full `collectJoints` walk, so a genuinely jointless model (an anchored
+--     prop, a vehicle body) costs the probe and nothing more;
+--   * `JOINT_RETRY_MAX` caps the attempts, because `collectJoints` can also
+--     return 0 with Motor6Ds present (both endpoints outside the slot table),
+--     and that case must stop rather than retry for the length of a session.
+-- The budget is per LIFE: `_rebuildRefs` clears it, so every respawn gets a
+-- fresh one.
+--
+-- PROVEN by `evidence/replay/recorder_v2/verify_rig_joints.py`, which extracts
+-- `collectJoints` / `_appendNewParts` / `_retryJoints` from THIS FILE BY TEXT,
+-- drives them over a character that gains its Motor6Ds late, WRITES a
+-- `.rig.json`, and hands that file to a checker that also fails the real
+-- delivered `rivGAP300.rig.json`.
+local JOINT_RETRY_MAX = 15   -- ~15 s at the 1 Hz rescan throttle
+
+function Tracker:_retryJoints(entry, char, debugLog)
+    if not char then return false end
+    local rig = entry.rig
+    if not rig then return false end
+    if rig.joints and #rig.joints > 0 then return false end
+    if (entry.jointRetries or 0) >= JOINT_RETRY_MAX then return false end
+    entry.jointRetries = (entry.jointRetries or 0) + 1
+    -- Probe before walking. A model that has no Motor6D anywhere has nothing
+    -- for collectJoints to find, and paying for the full walk once a second
+    -- for the rest of the session is exactly the cost this guard exists for.
+    local okProbe, hasMotor = pcall(function()
+        return char:FindFirstChildWhichIsA("Motor6D", true) ~= nil
+    end)
+    if not okProbe or not hasMotor then
+        if entry.jointRetries == JOINT_RETRY_MAX and debugLog then
+            debugLog(fmt("uid=%s JOINT RETRY gave up after %d attempts — no "
+                .. "Motor6D ever appeared; this life is recorded with an "
+                .. "EMPTY joint graph", tostring(entry.uid), JOINT_RETRY_MAX))
+        end
+        return false
+    end
+    local okCollect, joints = pcall(collectJoints, char, entry.refs, debugLog,
+                                    entry.uid)
+    if not okCollect or not joints or #joints == 0 then
+        if entry.jointRetries == JOINT_RETRY_MAX and debugLog then
+            debugLog(fmt("uid=%s JOINT RETRY gave up after %d attempts — "
+                .. "Motor6Ds exist but none resolves to a tracked slot pair; "
+                .. "this life is recorded with an EMPTY joint graph",
+                tostring(entry.uid), JOINT_RETRY_MAX))
+        end
+        return false
+    end
+    rig.joints = joints
+    -- The joint graph is late, so the stream's `#J` for this (uid, rev) has to
+    -- be re-issued; `drainDeclarations` supersedes the earlier one.
+    entry.declJoints = true
+    if debugLog then
+        debugLog(fmt("uid=%s JOINT RETRY filled an EMPTY joint graph on "
+            .. "attempt %d — %d Motor6Ds, %d parts. The life was captured "
+            .. "before the rig was assembled (respawn path has no readiness "
+            .. "gate); without this the revision would ship parentless bones.",
+            tostring(entry.uid), entry.jointRetries, #joints,
+            #(rig.parts or {})))
+    end
+    return true
 end
 
 -- Re-run partInfo on existing refs and enqueue any assets that materialized
@@ -3117,6 +5714,11 @@ function Tracker:_rescanExistingAssets(entry, debugLog)
                         tostring(new.colorMap)))
                 end
                 entry.rig.parts[i] = new
+                -- ROCORDER/4: appearance changed mid-recording. Re-declare the
+                -- slot so the change is IN the stream at the time it happened
+                -- (v3 only ever wrote the final state, at Stop, so a mid-game
+                -- skin swap was invisible and unrecoverable after a crash).
+                entry.declSlots[i] = true
                 enqueuePartAssets(inst, new, entry.uid, entry.displayName)
             end
         end
@@ -3183,26 +5785,84 @@ end
 -- existed. The importer keyframes hide_viewport + hide_render from these so a
 -- part vanishes (in viewport AND render) the moment it's destroyed.
 --
--- PART_SETTLE: a freshly-appeared part stays hidden for this long. Gun parts
+-- PART_SETTLE: a freshly-appeared part is WITHHELD for this long. Gun parts
 -- stream in + weld over ~0.3 s; capturing that transient shows a scatter of
--- unwelded meshes snapping together. Delaying the visible-span start hides the
--- assembly and the gun simply pops in complete. Parts that vanish before the
--- settle elapses are dropped entirely (pure assembly flicker).
+-- unwelded meshes snapping together. Withholding the slot hides the assembly
+-- and the gun simply pops in complete. Parts that vanish before the settle
+-- elapses never enter the file at all (pure assembly flicker).
+--
+-- ============================================================
+-- [2.4.2/SPANEDGE]  THE SPAN AND THE COLUMNS ARE ONE FACT.
+--
+-- THE DEFECT, MEASURED on the delivered artifact (rivGAP300, uid 1182978458,
+-- .rig.json revision 6): the revision declares fromT 366.4738 -> frame 10995,
+-- its partSpans all start at 367.59728 -> frame 11029, and the .rec columns
+-- resume at frame 11024. The sidecar said HIDDEN on five frames for which the
+-- stream carries a pose, and the importer honours the sidecar. That file is a
+-- ROCORDER/3 recording and the 0.166 s decomposes exactly:
+--     0.12000  PART_SETTLE, added to the span open time
+--     0.04628  the G15 two-clock skew (frames stamped with the SCHEDULED slot
+--              time, spans with the ACTUAL heartbeat time). G15 fixed that
+--              half in 2.0.0; ONE clock now stamps both.
+-- The settle half was still live here, and it is worse now than it was then:
+-- with the radius rule ([2.3.0/RADIUS]) EVERY return from scope re-opens every
+-- slot's span through this function, so a curiosity on one respawn became a
+-- defect on every single return.
+--
+-- THE RULE, and it is checkable by decoding rather than by reading this
+-- comment: for every slot, the frames the partSpans ADMIT must be exactly the
+-- frames on which that slot EMITS A COLUMN. The importer's convention is
+-- `f_start = round(from*fps)+1` and `f_end = round(to*fps)+1` EXCLUSIVE
+-- (rocorder_importer `_windows_to_frame_intervals`), so that means:
+--     open  at the sample time of the FIRST frame carrying the column
+--     close at the sample time of the FIRST frame that does NOT carry it
+-- Both are `self.currentT` at the tick the transition is detected — which is
+-- what this function now writes, with no offset on either side.
+--
+-- WHERE PART_SETTLE WENT. It is no longer an offset on the span; it is a HOLD
+-- on the SLOT, applied in `_entityRecord` (grep `partSettleUntil`). While the
+-- hold is running the slot is reported ABSENT: no presence bit, no column, no
+-- span. When it expires the slot goes present and the span opens on the SAME
+-- tick as its first column. The transient is still not in the recording — it
+-- is now not in it in EITHER place, instead of being in the stream and denied
+-- by the sidecar.
+--
+-- The hold arms ONCE per slot per revision, on the slot's FIRST presence.
+-- A RE-open never settles, and that is not a shortcut: within a revision
+-- `refs[i].inst` is never reassigned (`_appendNewParts` only APPENDS, and a
+-- respawn builds a whole new ref list through `_initSpans`), so a slot that
+-- was present, went absent and came back is the SAME Instance. It is already
+-- assembled; there is no transient to hide and four frames of real motion to
+-- lose. Parts present at life start are marked `everPresent` by `_initSpans`
+-- and have never settled.
+--
+-- REJECTED ALTERNATIVE: leave PART_SETTLE as a span offset and teach the
+-- IMPORTER to widen a span back out to its data. The importer already clamps
+-- a span that is WIDER than the data ([2.1.1/KEYCLAMP]); widening a NARROWER
+-- one would make the sidecar advisory in both directions, i.e. would delete
+-- the lifetime feature while leaving it in the file. It also puts the fix in
+-- the component that cannot see why the span is short.
+-- ============================================================
 local PART_SETTLE = 0.12
 
 -- Open/close a part's presence span on a present<->absent transition. Also
 -- maintains entry.partLost[i] (previously only updated when debugLog was on).
+-- [2.4.2/SPANEDGE] Both edges are `self.currentT` — the tick the transition is
+-- detected — and neither carries an offset. See the block above for why.
 function Tracker:_updateSpan(entry, i, lost)
     if entry.partLost[i] == lost then return end
     entry.partSpans    = entry.partSpans or {}
     entry.partSpanOpen = entry.partSpanOpen or {}
     if not lost then
-        -- Becoming present mid-life: open a span, delayed by the settle window
-        -- so the unwelded/assembling transient isn't shown.
-        entry.partSpanOpen[i] = (self.currentT or 0) + PART_SETTLE
+        -- Becoming present: open the span at THIS tick, the same tick that
+        -- carries the slot's first column. Any settle has already been served
+        -- as a hold in _entityRecord, during which no column was written.
+        entry.partSpanOpen[i] = self.currentT or 0
     else
-        -- Becoming absent: close the open span (unless it never outlived the
-        -- settle delay, in which case it was pure assembly flicker — drop it).
+        -- Becoming absent: close the open span at THIS tick — the first tick
+        -- that does NOT carry the column, which is the importer's exclusive
+        -- `f_end`. A span that never contained a frame (open == close) is
+        -- dropped rather than written as an empty window.
         local openAt = entry.partSpanOpen[i]
         if openAt ~= nil then
             local closeAt = self.currentT or 0
@@ -3219,20 +5879,244 @@ end
 
 -- Initialise span state for a freshly-built ref list. Parts present at life
 -- start get a span opened at lifeFromT with NO settle (they should show from
--- the first frame); absent refs wait for _updateSpan to open theirs (with
--- settle) if/when they appear.
+-- the first frame); absent refs wait for _updateSpan to open theirs if/when
+-- they appear, and serve the [2.4.2/SPANEDGE] hold first if that is their
+-- FIRST presence in this revision.
 function Tracker:_initSpans(entry, refs, encode)
     entry.partSpans    = {}
     entry.partSpanOpen = {}
+    -- [2.4.2/SPANEDGE] Per-revision, per-slot settle state. Reset here with
+    -- everything else that is scoped to a revision, so a respawn cannot
+    -- inherit a hold armed by the previous life.
+    --   everPresent[i]     this slot has been present at least once
+    --   partSettleUntil[i] the tick time at which its hold expires
+    entry.everPresent     = {}
+    entry.partSettleUntil = {}
+    -- ROCORDER/4 slot table. A fresh ref list IS a fresh revision: every
+    -- Instance in it is new (a respawn builds new Instances), so slot
+    -- numbering restarts at 0 and the frame carries the revision id.
+    --
+    -- Why per-revision and not one monotonic table per uid: bitmap width.
+    -- MEASURED on Rivals — 11,444 revision-slots over 422 revisions = 27.1
+    -- slots per revision, but over 66 players = 173.4 slots per player. A
+    -- per-player table needs a 22-byte presence bitmap on every frame where a
+    -- per-revision table needs 4. Same identity guarantee, 5.5x the cost.
+    entry.slotOf    = {}     -- live Instance -> slot (1-based internally)
+    entry.declSlots = {}     -- slots awaiting a #P declaration
+    entry.declRev   = true   -- revision awaiting an #E declaration
+    entry.declJoints = true  -- joint graph awaiting a #J declaration
+    -- [2.2.0/EMITTED] — THE STRUCTURAL HALF OF THE D-A FIX.
+    -- `emitted[i]` is true once a pose for slot i has actually been written
+    -- into a frame line of the CURRENT file for the CURRENT revision. The
+    -- `unchanged` bit is defined against "my previous emitted frame", so this
+    -- is the only state that may license it. Everything else that was being
+    -- used as a proxy is a lie at exactly one moment:
+    --   * entry.last[i] is primed BELOW, before any frame exists, so
+    --     `s ~= entry.last[i]` is false on the first frame of a life.
+    --   * entry.partLost[i] is set false BELOW for the same reason, so the
+    --     `partLost ~= false` guard added for appended slots does not fire.
+    -- Together those made EVERY slot of a brand-new life report changed=false
+    -- on its first frame. The only thing that saved the file was
+    -- Session:writeFrame forcing a full row when `entSeen[uid] ~= e.rev` —
+    -- i.e. the format's correctness rested entirely on the revision counter
+    -- having advanced. When it did not (D-B), the row was elided to nothing
+    -- and 1567 frames became undecodable. `emitted` removes that coupling:
+    -- a slot that has never been written is `changed` no matter what any
+    -- other bookkeeping says.
+    entry.emitted   = {}
     for i, r in ipairs(refs) do
-        if r.inst then entry.known[r.inst] = true end
+        if r.inst then
+            entry.known[r.inst] = true
+            entry.slotOf[r.inst] = i
+        end
+        entry.declSlots[i] = true
         local present = r.inst and r.inst:IsA("BasePart")
         entry.last[i] = present and encode(r.inst.CFrame) or "0,0,0,0,0,0,1"
         if present then
             entry.partLost[i]    = false
             entry.partSpanOpen[i] = entry.lifeFromT or 0
+            -- [2.4.2/SPANEDGE] Present at life start = already assembled.
+            -- Marking it here is what keeps the settle hold off the respawn
+            -- path, which has never settled and must not start.
+            entry.everPresent[i] = true
         else
             entry.partLost[i]    = true
+        end
+    end
+end
+
+-- Close the entry's current revision and open the next one. Called from every
+-- path that rebuilds a ref list (respawn, viewmodel Model swap, viewmodel
+-- weapon-swap rebuild). The CLOSE is recorded so it reaches the stream even if
+-- the client dies before Stop.
+function Tracker:_rollRevision(entry, closeT)
+    local r = entry.rev or 0
+    -- Every caller pushes the closing life into lifeHistory immediately before
+    -- calling us, so stamp it with the revision id the frames were tagged with.
+    local h = entry.lifeHistory
+    if h and h[#h] then h[#h].rev = r end
+    -- 2.2.0: the close goes on the TRACKER queue, not the entry. An entry that
+    -- is destroyed between the roll and the next drain (self-heal, static
+    -- rejection, Tracker:reset) used to take its pending `#C` with it, leaving
+    -- a revision the stream never closes. Queueing on the tracker makes the
+    -- close survive the entry, which is the whole point of a close.
+    if entry.declared then
+        self.pendingClose[#self.pendingClose + 1] =
+            { u = entry.uid, r = r, t = math.max(0, closeT or self.currentT or 0) }
+    end
+    entry.declared = false      -- the NEW revision has not been announced yet
+    -- The ledger is the single source of truth for "what may open next". Take
+    -- the new id FROM it rather than computing r+1 independently — two
+    -- counters that agree by construction cannot drift apart.
+    entry.rev = self:_openRev(entry.uid)
+    if entry.rev <= r then
+        -- Unreachable by construction; loud rather than silent because a
+        -- revision id going backwards is exactly D-B.
+        entry.rev = r + 1
+        self.revLedger[entry.uid] = r + 2
+    end
+end
+
+-- Drain every pending declaration into `sink(tag, table)`. Called by the
+-- heartbeat immediately after Tracker:snapshot and BEFORE the frame line is
+-- written, so a slot is always declared before any frame references it.
+-- `sink` is Session:writeRecord.
+function Tracker:drainDeclarations(sink)
+    -- Closes first, and from the TRACKER queue, so a revision closed by an
+    -- entry that no longer exists still reaches the stream. Draining these
+    -- before the `#E`s below also guarantees the file never contains a second
+    -- `#E` for a uid whose previous revision has not yet been closed.
+    if #self.pendingClose > 0 then
+        for _, c in ipairs(self.pendingClose) do
+            sink("C", { u = c.u, r = c.r, t = math.max(0, c.t or 0) })
+        end
+        table.clear(self.pendingClose)
+    end
+    for _, e in pairs(self.tracked) do
+        if e.declRev then
+            sink("E", {
+                u   = e.uid,
+                r   = e.rev or 0,
+                t   = math.max(0, e.lifeFromT or 0),
+                -- `k` is the entity KIND. 2.3.0 adds the discovered kinds
+                -- ("rig" | "skinned" | "vehicle" | "assembly"); a reader that
+                -- does not know them still decodes every frame, because `k` has
+                -- never been load-bearing for decoding — it is what an importer
+                -- uses to choose a collection.
+                k   = e.subjectKind
+                      or (e.isViewmodel and "viewmodel" or "player"),
+                rt  = e.rig.rigType,
+                n   = e.rig.name,
+                d   = e.displayName,
+                src = e.rig.sourcePath,
+            })
+            e.declRev = nil
+            -- The stream now contains this revision's `#E`, so a later close
+            -- for it is meaningful. Nothing else may set this.
+            e.declared = true
+        end
+        if e.declSlots and next(e.declSlots) ~= nil then
+            local idx = {}
+            local dropped = 0
+            for i in pairs(e.declSlots) do
+                if e.rig.parts[i] ~= nil then idx[#idx + 1] = i
+                else dropped += 1 end
+            end
+            if dropped > 0 then
+                -- REPLAY_STATUS 3.10: this used to drop a pending slot whose
+                -- rig.parts[i] was nil and then clear declSlots wholesale,
+                -- with no counter — "a module detecting its own inconsistency
+                -- and proceeding anyway". Unreachable today; now it is at
+                -- least COUNTED and re-queued rather than lost.
+                self.declDropped = (self.declDropped or 0) + dropped
+            end
+            table.sort(idx)
+            local runStart, prev
+            local function flushRun(a, b)
+                local ps = {}
+                for i = a, b do ps[#ps + 1] = e.rig.parts[i] end
+                sink("P", { u = e.uid, r = e.rev or 0,
+                            t = math.max(0, self.currentT or 0),
+                            f = a - 1, p = ps })
+            end
+            for _, i in ipairs(idx) do
+                if runStart == nil then runStart = i
+                elseif i ~= prev + 1 then flushRun(runStart, prev); runStart = i end
+                prev = i
+            end
+            if runStart then flushRun(runStart, prev) end
+            -- Re-queue anything that could not be declared this pass instead of
+            -- clearing wholesale; it will declare on a later tick once
+            -- rig.parts[i] exists. Declaration ALWAYS precedes the frame that
+            -- references a slot, and an undeclarable slot has no rig.parts
+            -- entry, so it also has no ref and no frame column.
+            local requeue = {}
+            for i in pairs(e.declSlots) do
+                if e.rig.parts[i] == nil then requeue[i] = true end
+            end
+            e.declSlots = requeue
+        end
+        if e.declJoints then
+            sink("J", { u = e.uid, r = e.rev or 0,
+                        t = math.max(0, self.currentT or 0),
+                        j = e.rig.joints or {} })
+            e.declJoints = nil
+        end
+    end
+    -- ANNOTATIONS LAST. `#R` and `#O` describe an entity the reader has
+    -- already been told about, and draining them after the declarations keeps
+    -- that true even on the tick a subject is created and immediately enters
+    -- scope. They are the last thing written before the frame line.
+    if #self.annot > 0 then
+        for _, a in ipairs(self.annot) do sink(a.tag, a.obj) end
+        table.clear(self.annot)
+    end
+end
+
+-- Force a full re-declaration of every tracked entity's CURRENT revision.
+-- Called at rec:Start, because the Tracker survives across recordings (Instant
+-- Replay) and a new .rec file has none of the earlier file's declarations.
+function Tracker:redeclareAll()
+    -- Closes queued while the PREVIOUS file was open are not ours to log — the
+    -- revision they close was never opened in this file. Dropped here, once,
+    -- rather than per-entry (2.2.0 moved the queue onto the tracker).
+    table.clear(self.pendingClose)
+    -- Annotations queued while the PREVIOUS file was open describe transitions
+    -- that file recorded. Carrying them forward would put an `#R` "left scope"
+    -- into a file that never showed the entity in scope. Dropped for the same
+    -- reason the closes are — and a subject that is still in scope re-announces
+    -- itself below.
+    table.clear(self.annot)
+    -- Lives retired while the PREVIOUS file was open belong to revisions that
+    -- file declared. The new file will not declare them, so its .rig.json must
+    -- not describe them. (The revision LEDGER deliberately does NOT reset: ids
+    -- staying monotonic across files costs nothing and removes a whole class
+    -- of collision.)
+    self.retired = {}
+    for _, e in pairs(self.tracked) do
+        e.declRev, e.declJoints = true, true
+        -- The NEW file has not announced this revision yet. Without this a
+        -- retire in the first ticks of file 2 would queue a `#C` for a `#E`
+        -- that only ever appeared in file 1.
+        e.declared  = false
+        e.declSlots = e.declSlots or {}
+        for i = 1, #(e.rig.parts or {}) do e.declSlots[i] = true end
+        -- A new file has none of the old file's frames, so nothing has been
+        -- emitted into it yet. Clearing `emitted` is what makes the first
+        -- frame of every file spell every present slot out in full — the same
+        -- guarantee `forceFull` gives, stated at the slot level where the
+        -- format rule is actually written.
+        e.emitted = {}
+        -- 2.3.0: a subject that is in scope at the moment a new file opens has
+        -- an `#R` enter record in the OLD file only. Re-announce it, so every
+        -- file is self-describing about why its entities are there — the same
+        -- property `redeclareAll` gives the declarations.
+        if e.isSubject and e.inScope then
+            self:_annot("R", {
+                u = e.uid, r = e.rev or 0,
+                t = math.max(0, self.currentT or 0),
+                i = true, d = e.lastDist, w = "seed",
+            })
         end
     end
 end
@@ -3293,9 +6177,11 @@ function Tracker:_rebuildRefs(entry, player, encode, debugLog)
         clothing       = entry.rig.clothing,
         characterMeshes = entry.rig.characterMeshes,
         externalParts  = entry.rig.externalParts,
+        bindPose       = entry.rig.bindPose,
     }
     entry.lifeHistory = entry.lifeHistory or {}
     entry.lifeHistory[#entry.lifeHistory + 1] = closedLife
+    self:_rollRevision(entry, closeT)
 
     -- Fresh state for the new life.
     entry.rig         = newRig
@@ -3307,6 +6193,11 @@ function Tracker:_rebuildRefs(entry, player, encode, debugLog)
     entry.lifeFromT   = self.currentT or 0
     entry.rescanSettled = false
     entry.consecutiveEmptyRescans = 0
+    -- [2.4.3/JOINTRETRY] The retry budget is PER LIFE. This is the path with
+    -- no readiness gate — `captureRig` runs the instant the Character identity
+    -- changes, before Roblox has welded the Motor6Ds — so it is precisely the
+    -- life that needs a fresh budget.
+    entry.jointRetries = 0
     self:_initSpans(entry, newRefs, encode)
 
     -- Enqueue assets for the new life (the closed life's assets are already
@@ -3369,6 +6260,11 @@ function Tracker:ensure(player, encode, debugLog)
         -- snapshotted into lifeHistory and a fresh life starts.
         lifeFromT      = self.currentT or 0,
         lifeHistory    = {},
+        -- ROCORDER/4 revision counter. Taken from the tracker ledger, NEVER
+        -- hardcoded to 0: if this uid was tracked and dropped earlier in the
+        -- session, reusing 0 would put a second slot table under a key the
+        -- stream has already used. That is D-B (2.2.0).
+        rev            = self:_openRev(uid),
     }
     self:_initSpans(entry, refs, encode)
     self.tracked[uid] = entry
@@ -3385,6 +6281,10 @@ function Tracker:ensure(player, encode, debugLog)
         end
         enqueueClothing(rig.clothing, uid, displayName)
         _applyBodyComposite(player.Character, rig, uid, _G.ROCORDER_CURRENT_DBG)
+        -- Engine-deformed layered garments (async; mutates rig.parts entries
+        -- with deformedGeom before rig.json is written at save time).
+        captureDeformedGarments(player, player.Character, rig, refs,
+            _G.ROCORDER_CURRENT_DBG)
     end
 
     if debugLog then
@@ -3415,6 +6315,181 @@ function Tracker:ensure(player, encode, debugLog)
     return entry
 end
 
+-- [2.3.0/DISCOVER]  Ensure a discovered subject. Deliberately the same shape as
+-- Tracker:ensure so a subject shares every piece of tracker plumbing players
+-- already use — declarations, presence spans, revisions, rigData.
+--
+-- The uid comes from `self.subjectUid[seed]` and NEVER from anything that can
+-- change while the recording runs. That map is what makes "same slot on
+-- return" true: a subject that leaves the radius, goes dormant for thirty
+-- seconds and comes back is the same uid, the same revision, and the same slot
+-- table. If it were keyed on AssemblyRootPart, sitting in the car would rename
+-- the car; if it were keyed on the Model, a game that reparents its NPCs would
+-- split one NPC into three armatures in Blender.
+function Tracker:ensureSubject(cand, encode, debugLog)
+    local seed = cand.seed
+    if seed == nil or seed.Parent == nil then return nil end
+    local uid = self.subjectUid[seed]
+    if uid and self.tracked[uid] then
+        local e = self.tracked[uid]
+        e.lastCand = cand
+        return e
+    end
+    if uid == nil then
+        uid = self.subjectNextUid
+        self.subjectNextUid = self.subjectNextUid - 1
+        self.subjectUid[seed] = uid
+    end
+
+    local ok, rig, refs = pcall(Subjects.captureRig, cand, uid)
+    if not ok or not rig or #rig.parts == 0 then
+        if debugLog then
+            debugLog(fmt("SUBJECT capture FAILED for %s (%s): %s",
+                cand.path, cand.kind, tostring(rig)))
+        end
+        return nil
+    end
+
+    local entry = {
+        uid = uid,
+        displayName = cand.name,
+        rig = rig, refs = refs, last = {},
+        char = cand.anchor, known = {},
+        ticks = 0, culledTicks = 0,
+        hadChar = true, partLost = {}, rangeIn = true,
+        lastScanClock = os.clock(),
+        lifeFromT   = self.currentT or 0,
+        lifeHistory = {},
+        rev         = self:_openRev(uid),
+        -- 2.3.0 subject fields.
+        isSubject   = true,
+        subjectKind = cand.kind,
+        scopeAnchor = refs[1] and refs[1].inst or seed,
+        seed        = seed,
+        lastCand    = cand,
+        -- A subject is born OUT of scope and is put into scope by the first
+        -- _radiusVerdict, so its `#R` enter record always exists in the file.
+        -- Being born "in scope" would leave the first appearance unexplained,
+        -- which is the inference this whole record type exists to remove.
+        inScope     = false,
+    }
+    if cand.seats and #cand.seats > 0 then
+        entry.seats = {}
+        for _, s in ipairs(cand.seats) do
+            -- `last` is deliberately ABSENT rather than false: the first
+            -- _seatWatch compares `occ ~= s.last`, and seeding it with `false`
+            -- would emit a spurious "vacated" #O on tick one for every empty
+            -- seat in the world.
+            entry.seats[#entry.seats + 1] = { inst = s.inst, slot = s.slot }
+        end
+    end
+    self:_initSpans(entry, refs, encode)
+    self.tracked[uid] = entry
+    self.subjectsSeen += 1
+
+    if EXTRACT_OK then
+        for i, r in ipairs(refs) do
+            if r.inst then enqueuePartAssets(r.inst, rig.parts[i], uid, cand.name) end
+        end
+    end
+    if debugLog then
+        debugLog(fmt("SUBJECT uid=%d kind=%s name=%s parts=%d joints=%d src=%s",
+            uid, cand.kind, cand.name, #rig.parts, #(rig.joints or {}), cand.path))
+    end
+    return entry
+end
+
+-- [2.3.0/DISCOVER]  The discovery driver.
+--
+-- Runs Subjects.scan on an interval, inside its own coroutine, yielding every
+-- 2,000 instances. It never runs inside a sample: the heartbeat only ever
+-- STARTS it, and picks the result up on a later tick. Its wall cost is
+-- MEASURED into `scanMs` and published in every `#H` record, because nobody
+-- has ever measured a full workspace walk in a game this recorder will be
+-- pointed at, and a guess here would be exactly the kind of number this
+-- project keeps having to retract.
+function Tracker:discoverTick(cfg, encode, debugLog)
+    if cfg.SRC_SUBJECTS == false then return end
+    local now = os.clock()
+    if self.scanBusy then return end
+    if now - self.scanAt < (cfg.DISCOVER_INTERVAL or 3.0) then return end
+    self.scanAt = now
+    self.scanBusy = true
+    local me = self
+    task.spawn(function()
+        local t0 = os.clock()
+        local ok, cands, stats = pcall(Subjects.scan, cfg, me.seedPos,
+            function() task.wait() end)
+        me.scanMs = (os.clock() - t0) * 1000
+        me.scanCount += 1
+        if not ok then
+            me.scanBusy = false
+            if debugLog then
+                debugLog("*** DISCOVERY SCAN FAILED: " .. tostring(cands))
+            end
+            me.scanStats = { scanFailed = true, error = tostring(cands) }
+            return
+        end
+        me.scanStats = stats
+        -- Remember every seed's position so the next pass can tell a moving
+        -- assembly from scenery without a second timed pass.
+        local nextPos = {}
+        for _, c in ipairs(cands) do
+            local okp, p = pcall(function() return c.seed.Position end)
+            if okp and p then nextPos[c.seed] = p end
+        end
+        me.seedPos = nextPos
+        me.pendingCands = cands
+        me.scanBusy = false
+    end)
+end
+
+-- Apply the most recent scan result. Called from snapshot, on the sampling
+-- thread, so entry creation is ordered against frame writing exactly like
+-- Tracker:ensure is.
+function Tracker:applyDiscovery(cfg, encode, debugLog)
+    local cands = self.pendingCands
+    if cands == nil then return end
+    self.pendingCands = nil
+    -- [2.4.0/NEARFIRST]  The selection rule lives in Subjects.rank, one place,
+    -- so the offline harness drives the deciding function and not a copy of it.
+    local me = self
+    local admit, rank = Subjects.rank(cands, cfg, function(c)
+        local u = me.subjectUid[c.seed]
+        return u ~= nil and me.tracked[u] ~= nil
+    end)
+    self.rankStats = rank
+    self.subjectsCapped += rank.capped
+    self.subjectsDeferred = (self.subjectsDeferred or 0) + rank.deferred
+    if rank.capped > 0 and debugLog then
+        debugLog(fmt("*** SUBJECT CAP HIT: %d candidate(s) refused at "
+            .. "MAX_SUBJECTS=%d. Nearest refused was %s studs away; farthest "
+            .. "ADMITTED was %s. Raise Max Subjects or lower Capture Radius.",
+            rank.capped, rank.maxSubjects,
+            rank.cappedNearestStuds and fmt("%.1f", rank.cappedNearestStuds)
+                or "unknown",
+            rank.admittedFarthestStuds and fmt("%.1f", rank.admittedFarthestStuds)
+                or "unknown"))
+    end
+    for _, c in ipairs(admit) do
+        self:ensureSubject(c, encode, debugLog)
+    end
+    -- A subject whose SEED is gone is retired properly (revision closed, `#C`
+    -- queued, id burned). A subject that merely fell out of the scan — which
+    -- is what happens when it moves behind a streaming boundary — is left
+    -- alone; the radius rule owns absence, and retiring on a scan miss would
+    -- re-open the same identity churn 2.2.0 fixed.
+    for uid, e in pairs(self.tracked) do
+        if e.isSubject and (e.seed == nil or e.seed.Parent == nil) then
+            if e.inScope then
+                self:_setScope(e, false, nil, "gone", debugLog)
+            end
+            self:_retireEntry(uid, self.currentT, "subject seed destroyed", debugLog)
+            if e.seed then self.subjectUid[e.seed] = nil end
+        end
+    end
+end
+
 -- Viewmodel: ensure / respawn. Parallel to player ensure + _rebuildRefs but
 -- on a Model (not a Player). The viewmodel uses VIEWMODEL_UID as its key in
 -- self.tracked so it shares all the existing Tracker plumbing — life
@@ -3442,6 +6517,7 @@ function Tracker:ensureViewmodel(vmodel, encode, debugLog)
         }
         entry.lifeHistory = entry.lifeHistory or {}
         entry.lifeHistory[#entry.lifeHistory + 1] = closedLife
+        self:_rollRevision(entry, closeT)
         entry.rig         = rig
         entry.refs        = refs
         entry.last        = {}
@@ -3469,11 +6545,25 @@ function Tracker:ensureViewmodel(vmodel, encode, debugLog)
             lifeFromT   = self.currentT or 0,
             lifeHistory = {},
             isViewmodel = true,
+            -- See Tracker:ensure. The viewmodel is the uid this matters for:
+            -- it is the ONLY entity whose entry is ever destroyed and rebuilt
+            -- (self-heal + static-template rejection), and hardcoding 0 here
+            -- is precisely what produced D-A and D-B on the first live /4
+            -- recording.
+            rev         = self:_openRev(VIEWMODEL_UID),
         }
         self.tracked[VIEWMODEL_UID] = entry
         if debugLog then
+            -- "life 1" is only true when this is genuinely the first entry for
+            -- the uid. The old message said "life 1 started" on every rebuild,
+            -- which is how a revision collision looked like normal operation
+            -- in the debug log of the first live recording.
             debugLog(fmt("viewmodel detected at %s (%d parts, %d joints) "
-                .. "— life 1 started", rig.sourcePath, #refs, #rig.joints))
+                .. "— revision %d started%s", rig.sourcePath, #refs,
+                #rig.joints, entry.rev,
+                entry.rev > 0 and " (REBUILT after an earlier entry was "
+                                  .. "retired; revision id continues, it does "
+                                  .. "NOT restart)" or " — first sighting"))
         end
     end
 
@@ -3521,6 +6611,7 @@ function Tracker:_viewmodelNewLife(entry, encode, debugLog)
         isViewmodel = true,
         sourcePath  = entry.rig.sourcePath,
     }
+    self:_rollRevision(entry, closeT)
     entry.rig         = rig
     entry.refs        = refs
     entry.last        = {}
@@ -3529,6 +6620,7 @@ function Tracker:_viewmodelNewLife(entry, encode, debugLog)
     entry.lifeFromT   = self.currentT or 0
     entry.rescanSettled = false
     entry.consecutiveEmptyRescans = 0
+    entry.jointRetries = 0          -- [2.4.3/JOINTRETRY] per-life budget
     self:_initSpans(entry, refs, encode)
     entry.vmCoreRefs = {}
     for _, r in ipairs(refs) do
@@ -3547,6 +6639,124 @@ function Tracker:_viewmodelNewLife(entry, encode, debugLog)
     return true
 end
 
+-- Build one ROCORDER/4 entity record from an entry's current refs.
+-- Returns nil if the entry has no slots.
+--
+--   present[i]  slot i's Instance still exists
+--   changed[i]  present AND the encoded pose differs from what this entry
+--               emitted in the PREVIOUS snapshot. The tracker only reports it;
+--               the Session decides whether to act on it (ELIDE_UNCHANGED),
+--               because the Instant Replay ring buffer must stay
+--               self-contained and cannot carry a reference to a frame that
+--               fell out of the window.
+--   poses[i]    encoded pose, or nil when absent
+--
+-- v3 emitted `entry.last[i]` — a STALE cached pose — for a part that no longer
+-- existed, forever, and told nobody (2,080 "LOST (using cache)" events in the
+-- Rivals session, logged only to the debug file). MEASURED with
+-- measure/v2_lost.py: those cached columns are 8.799% of every part-column in
+-- that file, 76.0 MB. /4 marks the slot ABSENT in the presence bitmap and
+-- writes nothing for it, which is both correct and smaller. A reader that
+-- wants v3's behaviour can carry the last pose forward itself — the difference
+-- is that now it KNOWS it is doing so.
+function Tracker:_entityRecord(entry, encode, debugLog)
+    local refs = entry.refs
+    local n = #refs
+    if n == 0 then return nil end
+    local present, changed, poses = {}, {}, {}
+    local flat = {}
+    local nf, anyAbsent = 0, false
+    local nowT = self.currentT or 0
+    for i = 1, n do
+        local pt = refs[i].inst
+        local lost = not (pt and pt.Parent and pt:IsA("BasePart"))
+        -- [2.4.2/SPANEDGE] THE SETTLE HOLD. PART_SETTLE used to shift the span
+        -- open time forward while the column was already being written, so the
+        -- sidecar denied frames the stream carried. It is a hold on the SLOT
+        -- now: for the settle window after a slot's FIRST presence in this
+        -- revision it is reported ABSENT, so no column and no span exist for
+        -- the assembly transient — the same thing said once instead of two
+        -- different things said in two places. A slot that has been present
+        -- before (`everPresent`) is the same Instance coming back from a
+        -- streaming/radius absence and is NOT held. Full reasoning at
+        -- PART_SETTLE / Tracker:_updateSpan.
+        if not lost and not (entry.everPresent or {})[i] then
+            entry.everPresent     = entry.everPresent or {}
+            entry.partSettleUntil = entry.partSettleUntil or {}
+            local until_ = entry.partSettleUntil[i]
+            if until_ == nil then
+                until_ = nowT + PART_SETTLE
+                entry.partSettleUntil[i] = until_
+            end
+            if nowT < until_ then
+                lost = true                     -- withhold: no column, no span
+            else
+                entry.everPresent[i]     = true
+                entry.partSettleUntil[i] = nil
+            end
+        end
+        if lost then
+            anyAbsent = true
+            present[i] = false
+            changed[i] = false
+        else
+            local s = encode(pt.CFrame)
+            present[i] = true
+            -- [2.2.0/EMITTED]
+            -- FORMAT RULE: an `unchanged` bit may only be set for a slot that
+            -- was PRESENT in this entity's previous emitted frame. Three ways
+            -- that can be violated, and all three are closed here:
+            --   1. the slot has never been emitted at all (first frame of a
+            --      life, first frame of a file, slot appended mid-revision by
+            --      _appendNewParts). `entry.emitted[i]` is the only honest
+            --      record of this; `entry.last` and `entry.partLost` are both
+            --      primed by _initSpans BEFORE any frame exists and so lie.
+            --      This is D-A. See the block in _initSpans.
+            --   2. the slot was ABSENT in the previous emitted frame and has
+            --      returned. entry.partLost[i] still holds the PREVIOUS
+            --      emitted state here — _updateSpan below is what advances it.
+            --   3. the pose genuinely differs.
+            changed[i] = (not entry.emitted[i])
+                      or (entry.partLost[i] ~= false)
+                      or (s ~= entry.last[i])
+            entry.last[i] = s
+            -- Marked here and not in Session:writeFrame because BOTH row forms
+            -- define slot i for the reader afterwards: the full form spells
+            -- every present slot out, the elided form writes the changed ones
+            -- and carries the rest. Either way this record is going into a
+            -- frame line, and after it slot i has a pose the reader holds.
+            entry.emitted[i] = true
+            poses[i] = s
+            nf += 1; flat[nf] = s
+        end
+        if lost ~= entry.partLost[i] then
+            if debugLog then
+                -- [2.4.2/SPANEDGE] A slot inside its settle hold is not GONE —
+                -- it has not arrived yet. Saying "GONE" there would be a third
+                -- statement of the same fact, and a false one.
+                local held = lost and (entry.partSettleUntil or {})[i] ~= nil
+                debugLog(fmt("uid=%d slot[%d] %s %s", entry.uid, i - 1,
+                    (entry.rig.parts[i] and entry.rig.parts[i].name) or "?",
+                    held and fmt("SETTLING (withheld until t=%.3f)",
+                                 (entry.partSettleUntil or {})[i])
+                         or (lost and "GONE (column dropped, presence bit cleared)"
+                                  or "REGAINED")))
+            end
+            self:_updateSpan(entry, i, lost)
+        end
+    end
+    return {
+        uid = entry.uid, rev = entry.rev or 0, n = n,
+        present = present, changed = changed, poses = poses,
+        -- Pre-rendered, UNELIDED form: presence bitmap only, every present
+        -- slot spelled out. This is what the IR ring buffer stores and what a
+        -- session writes when ELIDE_UNCHANGED is off.
+        full = tostring(entry.uid) .. "~" .. tostring(entry.rev or 0) .. "~"
+             .. (anyAbsent and packBits(present, n) or "") .. "~:"
+             .. table.concat(flat, "|", 1, nf),
+    }
+end
+
 function Tracker:snapshot(cfg, encode, debugLog)
     local entries = {}
     local cameraPos
@@ -3556,7 +6766,19 @@ function Tracker:snapshot(cfg, encode, debugLog)
     local localPlayer = Players.LocalPlayer
     local now = os.clock()
 
-    for _, p in ipairs(Players:GetPlayers()) do
+    -- [2.3.0/RADIUS] + [2.4.0/SCANRADIUS]  THE CAPTURE ORIGIN.
+    -- Camera, falling back to the local character's root. Through 2.3.2 this
+    -- was written out inline HERE and nowhere else, and the discovery side had
+    -- no origin at all — the two halves of the radius rule could not agree
+    -- because only one of them had an opinion. It is now `_captureOrigin()`,
+    -- one definition, called by both, so a change to the reference point
+    -- cannot land on one side only. When neither is readable the origin is nil
+    -- and _radiusVerdict HOLDS every verdict rather than inventing one.
+    local origin, originMode = _captureOrigin()
+    self.originMode = originMode
+
+    for _, p in ipairs((cfg.SRC_PLAYER_PARTS ~= false)
+                       and Players:GetPlayers() or {}) do
         -- Per-player include/exclude filter (+ INCLUDE_LOCAL). Excluded
         -- players are skipped entirely: not ensured (so their assets never
         -- enqueue) and not emitted as frame columns (so they stop appearing
@@ -3595,6 +6817,11 @@ function Tracker:snapshot(cfg, encode, debugLog)
                         entry.rescanSettled = false
                         entry.consecutiveEmptyRescans = 0
                     end
+                    -- [2.4.3/JOINTRETRY] `_appendNewParts` only re-collects
+                    -- joints when it APPENDED something; a respawn captures
+                    -- every part at once, so `added` is 0 and an empty joint
+                    -- graph was never revisited. This is the other half.
+                    self:_retryJoints(entry, char, debugLog)
                     self:_rescanExistingAssets(entry, debugLog)
                     self:_rescanClothing(entry, char, debugLog)
                 end
@@ -3614,29 +6841,12 @@ function Tracker:snapshot(cfg, encode, debugLog)
                 end
 
                 if inRange then
-                    local parts = {}
-                    for i, r in ipairs(entry.refs) do
-                        local s
-                        local pt = r.inst
-                        local lost = not (pt and pt.Parent and pt:IsA("BasePart"))
-                        if not lost then
-                            s = encode(pt.CFrame); entry.last[i] = s
-                        else
-                            s = entry.last[i] or "0,0,0,0,0,0,1"
-                        end
-                        if lost ~= entry.partLost[i] then
-                            if debugLog then
-                                debugLog(fmt("uid=%d part[%d] %s %s", p.UserId, i-1,
-                                    (entry.rig.parts[i] and entry.rig.parts[i].name) or "?",
-                                    lost and "LOST (using cache)" or "REGAINED"))
-                            end
-                            self:_updateSpan(entry, i, lost)
-                        end
-                        parts[i] = s
+                    local er = self:_entityRecord(entry, encode, debugLog)
+                    if er then
+                        entries[#entries+1] = er
+                        entry.ticks += 1
+                        entry.lastSeenClock = now  -- for per-session rig filtering
                     end
-                    entries[#entries+1] = tostring(p.UserId) .. ":" .. table.concat(parts, "|")
-                    entry.ticks += 1
-                    entry.lastSeenClock = now  -- for per-session rig filtering
                 else
                     entry.culledTicks += 1
                 end
@@ -3657,7 +6867,11 @@ function Tracker:snapshot(cfg, encode, debugLog)
         -- we don't keep a row alive pointing at a dead Instance, and so the
         -- diagnostic dump fires when there's truly nothing left.
         if entry and (not entry.char or not entry.char.Parent) then
-            self.tracked[VIEWMODEL_UID] = nil
+            -- 2.2.0: retire, do not delete. A bare delete threw away the
+            -- revision counter AND any queued `#C`, so the next detection
+            -- reopened the SAME (uid, rev) with a different slot table.
+            self:_retireEntry(VIEWMODEL_UID, self.currentT,
+                "previous Model gone", debugLog)
             entry = nil
             if debugLog then
                 debugLog("viewmodel detached (previous Model gone)")
@@ -3734,30 +6948,26 @@ function Tracker:snapshot(cfg, encode, debugLog)
                     entry.rescanSettled = false
                     entry.consecutiveEmptyRescans = 0
                 end
+                -- [2.4.3/JOINTRETRY] Same hole on the viewmodel: a weapon
+                -- draw builds a new life whose Motor6Ds are welded in after
+                -- the Model appears, and nothing re-collected them either.
+                self:_retryJoints(entry, vmodel, debugLog)
                 self:_rescanExistingAssets(entry, debugLog)
             end
             -- only emit when the viewmodel currently exists (Camera child
             -- present); when the viewmodel is detached we just skip the row
             -- for this frame — keeps it absent from any post-detach scenes.
-            local parts = {}
-            for i, r in ipairs(entry.refs) do
-                local pt = r.inst
-                local lost = not (pt and pt.Parent and pt:IsA("BasePart"))
-                if not lost then
-                    parts[i] = encode(pt.CFrame); entry.last[i] = parts[i]
-                else
-                    parts[i] = entry.last[i] or "0,0,0,0,0,0,1"
-                end
-                -- Presence spans: a swapped-away gun's parts go absent here and
-                -- their span closes, so the importer hides them instead of
-                -- leaving the old gun floating at its last pose.
-                if lost ~= entry.partLost[i] then
-                    self:_updateSpan(entry, i, lost)
-                end
+            -- Presence spans: a swapped-away gun's parts go absent here and
+            -- their span closes, so the importer hides them instead of
+            -- leaving the old gun floating at its last pose. Under /4 the
+            -- absence is also carried in the frame's presence bitmap, so it
+            -- survives even when the .rig.json does not (crash).
+            local er = self:_entityRecord(entry, encode, debugLog)
+            if er then
+                entries[#entries+1] = er
+                entry.ticks += 1
+                entry.lastSeenClock = now
             end
-            entries[#entries+1] = tostring(VIEWMODEL_UID) .. ":" .. table.concat(parts, "|")
-            entry.ticks += 1
-            entry.lastSeenClock = now
 
             -- Static-template detection. We keep tripping on Rivals'
             -- `PlayerScripts.Assets.Misc.ViewModelRoot` — an anchored
@@ -3806,13 +7016,63 @@ function Tracker:snapshot(cfg, encode, debugLog)
                                     p.X, p.Y, p.Z))
                             end
                             self._vmRejectedPaths[path] = true
-                            self.tracked[VIEWMODEL_UID] = nil
+                            -- 2.2.0 — THIS LINE PRODUCED D-A AND D-B.
+                            -- It used to be `self.tracked[VIEWMODEL_UID] = nil`.
+                            -- MEASURED on the first live /4 recording: it fired
+                            -- at t=2.062 against Rivals' storage template, the
+                            -- 8-slot entry vanished with its rev counter, and
+                            -- 66 ms later `Workspace.ViewModels.FirstPerson`
+                            -- was captured as a fresh 27-slot entry at rev 0
+                            -- again. The `#P` that followed re-declared slots
+                            -- 0..7 with different part names and extended the
+                            -- table to 27, and the frame at t=2.0967 marked all
+                            -- 27 unchanged with zero poses. 1567 of 1628 frames
+                            -- became undecodable. The rejection itself is
+                            -- correct and stays; what was wrong was dropping
+                            -- the entity without closing its revision.
+                            self:_retireEntry(VIEWMODEL_UID, self.currentT,
+                                "static-template rejection: " .. path, debugLog)
                             -- Force the diagnostic dump on the next tick
                             -- when no viewmodel is found, so the user sees
                             -- what other candidates exist.
                             self._vmDiagGate = { done = false }
                         end
                     end
+                end
+            end
+        end
+    end
+
+    -- ----------------------------------------------------------------
+    -- [2.3.0/DISCOVER] + [2.3.0/RADIUS]  Discovered subjects.
+    --
+    -- Ordered AFTER players and the viewmodel deliberately: a player is never
+    -- radius-culled, so putting players first means the frame's leading
+    -- columns are the ones that are always there, and a truncated file still
+    -- carries the entities the replay is about.
+    -- ----------------------------------------------------------------
+    if cfg.SRC_SUBJECTS ~= false then
+        self:applyDiscovery(cfg, encode, debugLog)
+        for _, entry in pairs(self.tracked) do
+            if entry.isSubject then
+                local live = self:_liveAnchor(entry)
+                if not live then
+                    -- The anchor part was streamed out or destroyed. Leave
+                    -- scope with the reason stated; applyDiscovery decides
+                    -- whether the whole subject is gone.
+                    if entry.inScope then
+                        self:_setScope(entry, false, nil, "gone", debugLog)
+                    end
+                elseif self:_radiusVerdict(entry, origin, cfg, debugLog) then
+                    self:_seatWatch(entry, debugLog)
+                    local er = self:_entityRecord(entry, encode, debugLog)
+                    if er then
+                        entries[#entries + 1] = er
+                        entry.ticks += 1
+                        entry.lastSeenClock = now
+                    end
+                else
+                    entry.culledTicks += 1
                 end
             end
         end
@@ -3826,17 +7086,57 @@ end
 -- Replay), so without this filter a recording's rig would include stale players
 -- from earlier sessions who have NO frames in this .rec (they import as a
 -- frozen pile of boxes at the origin).
--- ROCORDER-RIG/3: each player gets a `revisions[]` array. A revision is one
+-- ROCORDER-RIG/4: each player gets a `revisions[]` array. A revision is one
 -- "life" — a closed [fromT, toT] window with its own rig (parts/joints/
 -- clothing/charMeshes). The current life is recorded with `toT = nil` (still
 -- active at end of recording). The importer reads revisions and builds ONE
 -- armature per life in its own sub-collection, with visibility keyframed.
+-- 2.0.0: every revision now carries its own `rev` id — the SAME id the frame
+-- stream tags its columns with, so a consumer never has to infer which
+-- revision a frame belongs to from a [fromT, toT] window on a clock that used
+-- to disagree with the frames (G15). `fromT`/`toT` are clamped at 0 because
+-- the Tracker survives across recordings. Joints carry part0Slot/part1Slot,
+-- and bindPose gets a slot-keyed projection in `bindPoseSlots`.
 -- Backward-compat note for the importer: a player record may have either
 -- `revisions = [...]` (RIG/3) or the old `{rigType, parts, joints, ...}`
 -- top-level fields (RIG/2), depending on which recorder produced it.
+-- `bindPose` is captured off a posed CLONE of the character, so its keys are
+-- raw Instance names — the one join in this file that CANNOT be made
+-- slot-keyed at capture time, because the clone's Instances are not the
+-- tracked Instances. We project it onto slots here so consumers never have to
+-- do the name join themselves, and we count the misses instead of pretending
+-- there are none. Falls back to the de-duplicated "<name>_2" form.
+local function _bindPoseBySlot(rev)
+    local bp = rev.bindPose
+    local parts = rev.parts
+    if not bp or not parts then return nil, 0 end
+    local out, missed = nil, 0
+    for i, p in ipairs(parts) do
+        local nm = p.name
+        local cf = nm and (bp[nm] or bp[(tostring(nm):gsub("_%d+$", ""))])
+        if cf then
+            out = out or {}
+            out[tostring(i - 1)] = cf
+        else
+            missed += 1
+        end
+    end
+    return out, missed
+end
+
 function Tracker:rigData(filenameForRef, sinceClock)
+    -- Give in-flight engine-garment captures a bounded window to finish so
+    -- their deformedGeom pointers land in this rig data. (Measured race: a
+    -- 4.8 s recording saved rig.json at :20 while the wrapped mesh completed
+    -- at :21 — the import then silently ran the old reconstruction fallback.)
+    do
+        local deadline = os.clock() + 8
+        while (_G.ROCORDER_DEFORM_PENDING or 0) > 0 and os.clock() < deadline do
+            task.wait(0.1)
+        end
+    end
     local data = {
-        format = "ROCORDER-RIG/3",
+        format = RIG_FORMAT,
         recFile = filenameForRef,
         capturedAt = os.time(),
         players = {},
@@ -3845,6 +7145,13 @@ function Tracker:rigData(filenameForRef, sinceClock)
     for uid, e in pairs(self.tracked) do
         if (not sinceClock) or (e.lastSeenClock and e.lastSeenClock >= sinceClock) then
             local revisions = {}
+            -- Revisions from entries that were RETIRED earlier in this session
+            -- come first: their revision ids are lower by construction (the
+            -- ledger is monotonic) and the stream declared them, so the
+            -- sidecar has to as well.
+            for _, life in ipairs((self.retired[uid] or {}).lives or {}) do
+                revisions[#revisions + 1] = life
+            end
             for _, life in ipairs(e.lifeHistory or {}) do
                 revisions[#revisions + 1] = life
             end
@@ -3852,6 +7159,7 @@ function Tracker:rigData(filenameForRef, sinceClock)
             -- "still alive at recording end" — importer treats it as
             -- ending at the last frame.
             revisions[#revisions + 1] = {
+                rev             = e.rev or 0,
                 fromT           = e.lifeFromT or 0,
                 toT             = nil,
                 rigType         = e.rig.rigType,
@@ -3861,12 +7169,70 @@ function Tracker:rigData(filenameForRef, sinceClock)
                 clothing        = e.rig.clothing,
                 characterMeshes = e.rig.characterMeshes,
                 externalParts   = e.rig.externalParts,
+                bindPose        = e.rig.bindPose,
             }
+            -- ROCORDER/4: every revision carries its own `rev` id (the id the
+            -- frame stream tags its columns with) and a slot-keyed projection
+            -- of bindPose. fromT/toT are clamped at 0 because the Tracker
+            -- survives across recordings, so a life that began before this
+            -- file's Start would otherwise carry a timestamp from a clock this
+            -- file knows nothing about.
+            for ri, rv in ipairs(revisions) do
+                if rv.rev == nil then rv.rev = ri - 1 end
+                rv.fromT = math.max(0, rv.fromT or 0)
+                if rv.toT ~= nil then rv.toT = math.max(0, rv.toT) end
+                local bps, missed = _bindPoseBySlot(rv)
+                if bps then
+                    rv.bindPoseSlots = bps
+                    if missed > 0 then rv.bindPoseSlotsMissed = missed end
+                end
+            end
             data.players[tostring(uid)] = {
                 userId       = e.uid,
                 name         = e.rig.name,
                 displayName  = e.displayName,
                 revisions    = revisions,
+                -- 2.3.0. `kind` is additive: RIG/4 consumers that do not know
+                -- it read the record exactly as before. It is what lets an
+                -- importer put NPCs, vehicles and players in their own
+                -- collections instead of guessing from the uid's sign.
+                kind         = e.subjectKind
+                               or (e.isViewmodel and "viewmodel" or "player"),
+                subjectPath  = e.isSubject and e.rig.sourcePath or nil,
+                scopeEnters  = e.scopeEnters,
+                scopeExits   = e.scopeExits,
+            }
+            n += 1
+        end
+    end
+    -- Entities that are ONLY retired (nothing live under that uid at Stop).
+    -- The viewmodel reaches this state whenever the last thing that happened
+    -- to it was a self-heal or a static-template rejection.
+    for uid, keep in pairs(self.retired) do
+        if data.players[tostring(uid)] == nil and #(keep.lives or {}) > 0
+           and ((not sinceClock)
+                or (keep.lastSeenClock and keep.lastSeenClock >= sinceClock)) then
+            local revisions = {}
+            for _, life in ipairs(keep.lives) do
+                revisions[#revisions + 1] = life
+            end
+            for ri, rv in ipairs(revisions) do
+                if rv.rev == nil then rv.rev = ri - 1 end
+                rv.fromT = math.max(0, rv.fromT or 0)
+                if rv.toT ~= nil then rv.toT = math.max(0, rv.toT) end
+                local bps, missed = _bindPoseBySlot(rv)
+                if bps then
+                    rv.bindPoseSlots = bps
+                    if missed > 0 then rv.bindPoseSlotsMissed = missed end
+                end
+            end
+            data.players[tostring(uid)] = {
+                userId      = uid,
+                name        = keep.name,
+                displayName = keep.displayName,
+                revisions   = revisions,
+                kind        = keep.kind or "player",
+                retiredOnly = true,
             }
             n += 1
         end
@@ -3901,9 +7267,29 @@ function Session.new(folder, cfg, debugEnabled)
         debugEnabled  = debugEnabled,
         buffer        = {},
         debugBuffer   = {},
-        tickCount     = 0,
+        tickCount     = 0,       -- FRAMES actually written (= distinct samples)
+        slotCount     = 0,       -- tick slots those frames stand for
+        padSlots      = 0,       -- slotCount - tickCount: the v3 duplicate count
         gapCount      = 0,
         stallCount    = 0,
+        flushFailures = 0,
+        recordCount   = 0,
+        recordErrors  = 0,
+        -- G15 skew: how late each sample was against the slot it was credited
+        -- to. v3 never measured this, which is why every recording on disk is
+        -- wrong by an unknown amount.
+        skewN         = 0,
+        skewSum       = 0,
+        skewMax       = 0,
+        skewHist      = { 0,0,0,0,0,0,0,0,0,0 },
+        healthAt      = 0,
+        -- ROCORDER/4 elision state, per SESSION (never per tracker) so an
+        -- Instant Replay clip and a live recording cannot contaminate each
+        -- other's carry-forward.
+        entSeen       = {},      -- uid -> revision last written in THIS file
+        forceFull     = true,    -- first frame of a file is never elided
+        keyAt         = -1e9,    -- t of the last "!" keyframe
+        keyCount      = 0,
         startedAt     = os.time(),
         startClock    = os.clock(),
         cfg           = cfg,
@@ -3914,17 +7300,136 @@ function Session.new(folder, cfg, debugEnabled)
     return self
 end
 
+-- Skew histogram edges in seconds. The point is the MAGNITUDE of G15, which
+-- has never been measured on any recording that exists.
+local SKEW_EDGES = { 0.005, 0.010, 0.020, 0.040, 0.080, 0.160, 0.320, 0.640, 1.280 }
+function Session:noteSkew(skew)
+    if skew < 0 then skew = 0 end
+    self.skewN += 1
+    self.skewSum += skew
+    if skew > self.skewMax then self.skewMax = skew end
+    local b = #SKEW_EDGES + 1
+    for i, e in ipairs(SKEW_EDGES) do
+        if skew < e then b = i; break end
+    end
+    self.skewHist[b] += 1
+end
+
 function Session:_path(name) return self.folder .. "/" .. name end
 
-function Session:writeHeader(roster)
+-- [2.3.0/POLICY]  The capture policy that produced this file.
+--
+-- A reader must never have to INFER why an entity is in a recording or why it
+-- stopped being in one. `capturePolicy` says what the rule WAS; the `#R`
+-- records say when it fired. Stamped into the .rec header, the .meta.json and
+-- the `#M` end record, so it survives losing any one of them.
+--
+-- `basis` is not decoration. Every default here was derived from
+-- evidence/replay/survey/results (four live games) and the string names the
+-- artifact, so the next person to change a default has to argue with a
+-- measurement instead of with a preference.
+local function _capturePolicy(cfg)
+    local kinds = cfg.SUBJECT_KINDS or "Rigs+Vehicles"
+    return {
+        subjectsEnabled  = cfg.SRC_SUBJECTS ~= false,
+        subjectKinds     = kinds,
+        radiusStuds      = cfg.CAPTURE_RADIUS,
+        hysteresis       = cfg.RADIUS_HYSTERESIS,
+        leaveRadiusStuds = (cfg.CAPTURE_RADIUS or 300)
+                           * (cfg.RADIUS_HYSTERESIS or 1.2),
+        originPreference = "camera, then local HumanoidRootPart",
+        playersAlwaysIncluded = true,
+        playerMaxDistance = cfg.MAX_DISTANCE,
+        maxSubjectParts  = cfg.MAX_SUBJECT_PARTS,
+        maxSubjects      = cfg.MAX_SUBJECTS,
+        discoverIntervalSec = cfg.DISCOVER_INTERVAL,
+        -- [2.4.0/SCANRADIUS] + [2.4.0/NEARFIRST]. Stated because through 2.3.2
+        -- this block described a policy the code did not implement: DISCOVERY
+        -- had no distance test of any kind and the cap picked in hash order
+        -- over Instance pointers (REPLAY_STATUS.md 3.11 — four subjects
+        -- tracked at 5,000 studs, none of the four at 50). These three keys
+        -- say what 2.4.0 does, and evidence/replay/recorder_v2/
+        -- verify_capture_layer.py proves each of them off decoded bytes.
+        --
+        -- [2.4.4/NOSELFCERT] `discoveryRadiusBounded = true` USED TO BE THE
+        -- FOURTH, and it is gone. It was a bare literal — no code path could
+        -- ever make it false — so it detected an OLD recorder and never a
+        -- REGRESSED one: strip the distance test out of Subjects.scan and the
+        -- header still certified that discovery was radius-bounded.
+        --
+        -- It cannot be honestly derived HERE either. This block is written
+        -- into the `#H` at session START, before any scan has run, so the
+        -- recorder has nothing to derive from; deriving it from
+        -- `cfg.CAPTURE_RADIUS` would only re-detect configuration, which is
+        -- not the thing that regressed. Every other key in this table is a
+        -- CONFIGURATION fact, which the recorder does know at this moment.
+        --
+        -- The evidence lives in the artifact instead — but NOT in the place
+        -- this comment named until Round 13. RETRACTED: `discovery.outOfRadius`
+        -- and `discovery.originMode` are fields of the `stats` table LITERAL in
+        -- `Subjects.scan`, built before the loop, so they survive deleting the
+        -- distance test and are absent only when no SCAN ran. Keying on them
+        -- passed a regressed recorder, MEASURED.
+        --
+        -- The evidence is the SEPARATION in the values:
+        --     farthestKeptStuds <= radiusStuds * hysteresis < nearestRejected
+        -- assigned in the ADMITTED and REFUSED branches respectively, the
+        -- second reachable only through the comparison itself, plus
+        -- `Subjects.rank`'s `admittedFarthestStuds` per `#H` tick as a second
+        -- producer. `validate_latest.py` criterion 2 derives the claim from
+        -- those and treats a missing key as NO CLAIM rather than as failure;
+        -- `recorder_v2/verify_bounded_gate.py` holds the arms, including a file
+        -- written by this loop with the distance test actually removed.
+        discoveryScanRadiusStuds = (cfg.CAPTURE_RADIUS or 300)
+                                   * (cfg.RADIUS_HYSTERESIS or 1.2),
+        subjectSelection = "nearest-first by distance from the capture origin; "
+            .. "an already-tracked subject keeps its place but still consumes "
+            .. "budget; a candidate outside the ENTER radius that is not yet "
+            .. "tracked is DEFERRED, not declared",
+        declarationRule = "a subject is declared (#E/#P/#J) on the tick it "
+            .. "first enters the enter-radius, never before, so a declared "
+            .. "entity with zero columns cannot appear unexplained",
+        vehicleUnit      = "assembly via BasePart:GetConnectedParts(true) from "
+            .. "a stable seed; player-character parts excluded",
+        seatedPlayerPolicy = "the player stays its own entity in world space; "
+            .. "occupancy is stated in #O and never folded into the vehicle's "
+            .. "slot table",
+        gapPolicy = "leaving scope closes every presence span and forces a full "
+            .. "row on return, so nothing interpolates across the gap",
+        jointPoses = false,
+        jointPosesNote = "ROCORDER/4 carries no per-joint pose. Joints are in "
+            .. "the sidecar (#J) for the bind graph only. See CAPTURE_LAYER.md "
+            .. "section 6 for the price and the reserved /5 record.",
+        basis = "defaults sized from evidence/replay/survey/results (4 live "
+            .. "games, survey v1.2.0); see evidence/replay/CAPTURE_LAYER.md",
+    }
+end
+
+function Session:writeHeader(roster, scanStats)
     local header = {
-        format       = "ROCORDER/3",
+        format       = REC_FORMAT,
+        formatMajor  = 4,
+        -- A reader that meets an unknown string here MUST REFUSE the file
+        -- rather than render something subtly wrong (REPLAY_FORMAT A3/§2.3).
+        requiredFeatures = { "frame/4", "slots/1", "presence/1",
+                             self.cfg.ELIDE_UNCHANGED ~= false and "unchanged/1" or nil },
         recorder     = ROCORDER_VERSION,
         placeId      = self.placeId,
         placeName    = self.placeName,
         jobId        = game.JobId,
         startedAt    = self.startedAt,
+        -- `tickRate` is now explicitly a REQUEST, not a delivery claim. What
+        -- was achieved is in the #H records and in the meta sidecar. v3's
+        -- header said 30 and the file delivered 19.19 distinct samples per
+        -- second; nothing on disk recorded that.
         tickRate     = self.cfg.TICK_RATE,
+        tickRateMeaning = "requested sampling ceiling; see meta.achievedHz and the #H records",
+        frameCadence = "distinct-samples-only",
+        -- Both frame timestamps and every lifetime in the .rig.json are now on
+        -- this one clock (G15). v3 stamped frames with the SCHEDULED slot time
+        -- and lifetimes with the ACTUAL heartbeat time.
+        timeBase     = "sample-clock-seconds-since-start",
+        timePrecision = 4,
         posPrecision = self.cfg.POS_PRECISION,
         rotPrecision = self.cfg.ROT_PRECISION,
         captureMode  = "parts-posquat",
@@ -3934,7 +7439,17 @@ function Session:writeHeader(roster)
         sources      = {
             playerParts = self.cfg.SRC_PLAYER_PARTS and true or false,
             camera      = self.cfg.SRC_CAMERA      and true or false,
+            viewmodel   = self.cfg.CAPTURE_VIEWMODEL ~= false,
+            subjects    = self.cfg.SRC_SUBJECTS ~= false,
         },
+        -- ANNOTATION record tags present in this file. Deliberately NOT in
+        -- requiredFeatures: a reader that skips every one of them decodes
+        -- exactly what it decoded before they existed.
+        annotations   = { "H", "M", "R", "O" },
+        -- [2.3.0/POLICY]
+        capturePolicy = _capturePolicy(self.cfg),
+        -- [2.3.0/STREAM]
+        streaming     = _streamingReport(scanStats),
         columns       = { "px","py","pz","qx","qy","qz","qw" },
         cameraColumns = { "px","py","pz","qx","qy","qz","qw","fov" },
         roster        = roster,
@@ -3954,6 +7469,46 @@ function Session:writeHeader(roster)
         -- Extractor backend status: did the Actor scaffold (1.9.18+) load,
         -- or are we on the serial fallback? Persisted to the debug log so
         -- we don't need the Roblox dev console to know which path is live.
+        -- [2.3.0/POLICY] + [2.3.0/STREAM] echoed at Start, so a user reading
+        -- the debug log alone knows what this file was allowed to contain.
+        local pol = header.capturePolicy
+        self:debugLog(fmt(
+            "CAPTURE POLICY subjects=%s kinds=%s radius=%s leave=%.0f "
+         .. "maxParts=%s maxSubjects=%s discoverEvery=%ss playersAlways=true",
+            tostring(pol.subjectsEnabled), tostring(pol.subjectKinds),
+            tostring(pol.radiusStuds), pol.leaveRadiusStuds or 0,
+            tostring(pol.maxSubjectParts), tostring(pol.maxSubjects),
+            tostring(pol.discoverIntervalSec)))
+        local st = header.streaming
+        self:debugLog(fmt(
+            "STREAMING enabled=%s targetRadius=%s players=%s charsVisible=%s "
+         .. "humanoids=%s nonPlayer=%s rigsResolved=%s rigsUNRESOLVED=%s",
+            tostring(st.enabled), tostring(st.targetRadius),
+            tostring(st.playersInServer), tostring(st.charactersVisible),
+            tostring(st.humanoidsInWorld), tostring(st.humanoidsNonPlayer),
+            tostring(st.rigsResolved), tostring(st.rigsUnresolved)))
+        if st.enabled == true then
+            self:debugLog("*** StreamingEnabled is TRUE. A client-side "
+                .. "recorder cannot record what the server never replicated. "
+                .. "Every count in this file is a statement about THIS CLIENT.")
+        end
+        -- [2.4.1/STREAMHONEST] D-7: WARN, NEVER CHANGE. The quality setting
+        -- gates streaming distance (T2-25), so it is an upstream cause of how
+        -- much of the world this file contains — and it MOVED mid-session in
+        -- the one live streaming capture on disk. Say it out loud at Start so
+        -- the number is in the log even if nobody opens the meta sidecar.
+        local gq = st.graphics or {}
+        self:debugLog(fmt(
+            "GRAPHICS saved=%s numeric=%s auto=%s renderQuality=%s "
+         .. "(RO3D does NOT change this — D-7)",
+            tostring(gq.savedQualityLevel), tostring(gq.graphicsQualityLevel),
+            tostring(gq.isUsingAutoQuality), tostring(gq.masterQualityRender)))
+        if st.enabled == true and gq.isUsingAutoQuality == true then
+            self:debugLog("*** StreamingEnabled AND automatic graphics "
+                .. "quality: the streaming radius can move DURING this "
+                .. "recording without anything in the game changing. "
+                .. "Completeness is not comparable across the session.")
+        end
         self:debugLog(fmt("EXTRACTOR backend=%s%s",
             _G.ROCORDER_ACTOR_OK and "actor-parallel" or "serial",
             (_G.ROCORDER_ACTOR_OK == false and _G.ROCORDER_ACTOR_ERR)
@@ -3962,13 +7517,137 @@ function Session:writeHeader(roster)
     end
 end
 
-function Session:writeFrame(t, snapshot)
+-- One in-band record line. Every declaration, health counter and end marker
+-- goes through here, into the SAME append-only buffer as the frames, so the
+-- .rec is prefix-valid: truncate it anywhere and everything before the cut is
+-- still a complete, self-describing recording (fix 4 — the crash inversion).
+function Session:writeRecord(tag, obj)
+    local ok, js = pcall(function() return HttpService:JSONEncode(obj) end)
+    if not ok then
+        self.recordErrors += 1
+        self:debugLog(fmt("*** RECORD ENCODE FAILED tag=%s: %s", tag, tostring(js)))
+        return false
+    end
+    self.buffer[#self.buffer + 1] = "#" .. tag .. " " .. js
+    self.recordCount += 1
+    return true
+end
+
+-- In-band health record. This is what makes an unhealthy session impossible to
+-- mistake for a clean one: the achieved rate, the padding, the gaps, the flush
+-- failures and the clock skew are written INTO the recording, periodically, so
+-- they survive a crash and cannot be reconstructed wrongly afterwards.
+function Session:writeHealth(t)
+    local el = self:elapsed()
+    -- 2.3.0 discovery counters. The workspace walk has NEVER been measured in
+    -- a game this recorder will be pointed at (the survey's walk was a
+    -- different script, run twice, not on a sampling budget), so its cost goes
+    -- into the file rather than into a comment claiming it is cheap.
+    local tr = self.tracker
+    local disc = tr and {
+        scans       = tr.scanCount,
+        lastScanMs  = tr.scanMs and (math.floor(tr.scanMs * 100 + 0.5) / 100) or nil,
+        subjects    = tr.subjectsSeen,
+        cappedTicks = tr.subjectsCapped,
+        originBlind = tr.originUnreadableTicks,
+        rigsUnresolved = tr.scanStats and tr.scanStats.rigsUnresolved or nil,
+        oversize    = tr.scanStats and tr.scanStats.oversize or nil,
+        -- [2.4.0/SCANRADIUS] + [2.4.0/NEARFIRST]. What the radius gate and the
+        -- cap actually DID, per health tick, in the file. Without these a thin
+        -- subject list is indistinguishable from an empty world, which is
+        -- exactly the inference this project keeps getting wrong.
+        originMode  = tr.originMode or (tr.scanStats and tr.scanStats.originMode)
+                      or nil,
+        outOfRadius = tr.scanStats and tr.scanStats.outOfRadius or nil,
+        anchorsFound = tr.scanStats and tr.scanStats.anchorsFound or nil,
+        candidates  = tr.scanStats and tr.scanStats.candidates or nil,
+        nearestRejectedStuds = tr.scanStats
+                               and tr.scanStats.nearestRejectedStuds or nil,
+        deferred    = tr.subjectsDeferred,
+        cappedNearestStuds = tr.rankStats and tr.rankStats.cappedNearestStuds
+                             or nil,
+        admittedFarthestStuds = tr.rankStats
+                                and tr.rankStats.admittedFarthestStuds or nil,
+    } or nil
+    self:writeRecord("H", {
+        t         = t,
+        discovery = disc,
+        frames    = self.tickCount,
+        slots     = self.slotCount,
+        pad       = self.padSlots,
+        achievedHz = el > 0 and (self.tickCount / el) or 0,
+        declaredHz = self.cfg.TICK_RATE,
+        gaps      = self.gapCount,
+        stalls    = self.stallCount,
+        flushFail = self.flushFailures,
+        recErr    = self.recordErrors,
+        skewN     = self.skewN,
+        skewMean  = self.skewN > 0 and (self.skewSum / self.skewN) or 0,
+        skewMax   = self.skewMax,
+        skewHist  = self.skewHist,
+        bytes     = self.bytesWritten,
+    })
+end
+
+-- `snapshot` is an array of entity records from Tracker:_entityRecord, plus at
+-- most one { cam = "cam:..." }. `slots` is how many TICK SLOTS this one real
+-- sample stands for — v3 wrote `slots` byte-identical copies of this line
+-- (36.028% of the Rivals file); /4 writes the line once and says *<slots>.
+function Session:writeFrame(t, snapshot, slots)
+    slots = slots or 1
+    local elide = self.cfg.ELIDE_UNCHANGED ~= false
+    -- KEYFRAME. Eliding unchanged columns makes a frame depend on the frame
+    -- before it, which would cost the reader random access — and the MVP hub's
+    -- whole design is "seek, do not stream". So every KEYFRAME_SEC seconds one
+    -- frame writes every entity in full and is marked with a trailing "!". A
+    -- decoder may begin at any "!" frame; between them it must carry state.
+    local isKey = (not elide) or self.forceFull
+                  or (t - (self.keyAt or -1e9)) >= (self.cfg.KEYFRAME_SEC or 5.0)
     local n = #snapshot
     local line = table.create and table.create(n + 1) or {}
-    line[1] = "t=" .. fmt("%." .. self.cfg.POS_PRECISION .. "f", t)
-    for i = 1, n do line[i + 1] = snapshot[i] end
+    line[1] = ((slots > 1) and fmt("F%.4f*%d", t, slots) or fmt("F%.4f", t))
+              .. (isKey and "!" or "")
+    local nl = 1
+    for i = 1, n do
+        local e = snapshot[i]
+        if e.cam then
+            nl += 1; line[nl] = e.cam
+        elseif isKey or self.entSeen[e.uid] ~= e.rev then
+            -- Full form: presence bitmap only, every present slot spelled out.
+            -- Forced on the first frame of the file and on every revision roll,
+            -- because the reader has no carry-forward state for either.
+            nl += 1; line[nl] = e.full
+            self.entSeen[e.uid] = e.rev
+        else
+            local ns = e.n
+            local present, changed, poses = e.present, e.changed, e.poses
+            local same = {}
+            local out = {}
+            local no, anyAbsent, anySame = 0, false, false
+            for k = 1, ns do
+                if present[k] then
+                    if changed[k] then
+                        no += 1; out[no] = poses[k]
+                    else
+                        same[k] = true; anySame = true
+                    end
+                else
+                    anyAbsent = true
+                end
+            end
+            nl += 1
+            line[nl] = tostring(e.uid) .. "~" .. tostring(e.rev) .. "~"
+                    .. (anyAbsent and packBits(present, ns) or "") .. "~"
+                    .. (anySame and packBits(same, ns) or "") .. ":"
+                    .. table.concat(out, "|", 1, no)
+        end
+    end
     self.buffer[#self.buffer + 1] = table.concat(line, ";")
     self.tickCount += 1
+    self.slotCount += slots
+    self.padSlots  += (slots - 1)
+    if isKey then self.keyAt = t; self.keyCount += 1 end
+    self.forceFull = false
 end
 
 function Session:flush()
@@ -3979,8 +7658,9 @@ function Session:flush()
         self.bytesWritten = self.bytesWritten + #chunk
         table.clear(self.buffer)
     else
-        self:debugLog(fmt("*** FLUSH FAILED: %s — kept %d lines for retry",
-            tostring(err), #self.buffer))
+        self.flushFailures += 1
+        self:debugLog(fmt("*** FLUSH FAILED (%d so far): %s — kept %d lines for retry",
+            self.flushFailures, tostring(err), #self.buffer))
     end
 end
 
@@ -4003,32 +7683,91 @@ function Session:writeRig(rigData)
     return ok
 end
 
--- Sidecar meta file written at Stop. Holds the things the Files-tab UI wants
--- without needing to scan the (possibly huge) .rec for them.
-function Session:writeMeta()
-    local meta = {
-        format      = "ROCORDER-META/1",
+-- Sidecar meta file. Written TWICE now (fix 4): once at Start with
+-- complete=false, and again at Stop with complete=true. v3 wrote it only at
+-- Stop, so a crashed session was indistinguishable from an ordinary one in the
+-- Files tab — it listed normally and died at import.
+--
+-- `complete` may never be written without `completeBasis` naming the check
+-- that produced it (REPLAY_FORMAT §2.3).
+function Session:buildMeta(complete)
+    local el = self:elapsed()
+    return {
+        format      = META_FORMAT,
         recFile     = self.filename,
         recorder    = ROCORDER_VERSION,
+        recFormat   = REC_FORMAT,
         placeId     = self.placeId,
         placeName   = self.placeName,
         jobId       = game.JobId,
         startedAt   = self.startedAt,
-        endedAt     = os.time(),
-        durationSec = self:elapsed(),
+        endedAt     = complete and os.time() or nil,
+        durationSec = el,
         frameCount  = self.tickCount,
+        slotCount   = self.slotCount,
+        padSlots    = self.padSlots,
+        keyFrames   = self.keyCount,
+        keyframeSec = self.cfg.KEYFRAME_SEC,
         byteCount   = self.bytesWritten,
         tickRate    = self.cfg.TICK_RATE,
+        -- THE number v3 never wrote down. Rivals declared 30 and delivered
+        -- 19.1925; nothing on disk said so.
+        achievedHz  = el > 0 and (self.tickCount / el) or 0,
+        gapCount    = self.gapCount,
+        stallCount  = self.stallCount,
+        flushFailures = self.flushFailures,
+        recordCount = self.recordCount,
+        recordErrors  = self.recordErrors,
+        skew        = {
+            n    = self.skewN,
+            mean = self.skewN > 0 and (self.skewSum / self.skewN) or 0,
+            max  = self.skewMax,
+            hist = self.skewHist,
+            edges = SKEW_EDGES,
+        },
+        complete    = complete and true or false,
+        completeBasis = complete
+            and "Stop() ran: buffer flushed, rig written, meta rewritten"
+            or  "written at Start; Stop has not run. If you see this on disk "
+             .. "the recording was interrupted — run rec_recover.py on the .rec",
         sources     = {
             playerParts = self.cfg.SRC_PLAYER_PARTS and true or false,
             camera      = self.cfg.SRC_CAMERA      and true or false,
+            viewmodel   = self.cfg.CAPTURE_VIEWMODEL ~= false,
+            subjects    = self.cfg.SRC_SUBJECTS ~= false,
         },
+        -- [2.3.0/POLICY] / [2.3.0/STREAM]. Duplicated from the header on
+        -- purpose: `.meta.json` is what the Files tab and every offline tool
+        -- read first, and a crashed session may have a meta and a truncated
+        -- header-only .rec.
+        capturePolicy = _capturePolicy(self.cfg),
+        streaming   = _streamingReport(self.tracker and self.tracker.scanStats),
+        discovery   = self.tracker and {
+            scans          = self.tracker.scanCount,
+            lastScanMs     = self.tracker.scanMs,
+            subjectsTracked = self.tracker.subjectsSeen,
+            subjectsOverCap = self.tracker.subjectsCapped,
+            originUnreadableTicks = self.tracker.originUnreadableTicks,
+            stats          = self.tracker.scanStats,
+        } or nil,
     }
+end
+
+function Session:writeMeta(complete)
     pcall(writefile, self:_path(self.metaFilename),
-        HttpService:JSONEncode(meta))
+        HttpService:JSONEncode(self:buildMeta(complete)))
 end
 
 function Session:elapsed() return os.clock() - self.startClock end
+
+-- Stable closure so the per-tick declaration drain does not allocate.
+function Session:recordSink()
+    if not self._sink then
+        local me = self
+        self._sink = function(tag, obj) return me:writeRecord(tag, obj) end
+    end
+    return self._sink
+end
 
 ----------------------------------------------------------------
 -- Replay — circular buffer of the last N seconds of frames.
@@ -4055,9 +7794,9 @@ function Replay:reconfigure(maxSec, tickRate)
     self.count = 0
 end
 
-function Replay:push(t, snapshot)
+function Replay:push(t, snapshot, slots)
     local i = ((self.head - 1) % self.maxFrames) + 1
-    self.buf[i] = { t = t, snapshot = snapshot }
+    self.buf[i] = { t = t, snapshot = snapshot, slots = slots or 1 }
     self.head = i + 1
     if self.count < self.maxFrames then self.count = self.count + 1 end
 end
@@ -4157,6 +7896,7 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
             local endsBeforeClip  = (rTo ~= nil) and (rTo < t0)
             if not (startsAfterClip or endsBeforeClip) then
                 local newRev = {
+                    rev             = rev.rev,
                     fromT           = math.max(0, rFrom - t0),
                     toT             = (rTo == nil) and nil
                                        or math.min(clipDuration, rTo - t0),
@@ -4166,6 +7906,7 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
                     clothing        = rev.clothing,
                     characterMeshes = rev.characterMeshes,
                     externalParts   = rev.externalParts,
+                    bindPose        = rev.bindPose,
                     isViewmodel     = rev.isViewmodel,
                     sourcePath      = rev.sourcePath,
                 }
@@ -4192,6 +7933,8 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
                 name        = p.name,
                 displayName = p.displayName,
                 revisions   = kept_revs,
+                kind        = p.kind,
+                subjectPath = p.subjectPath,
             }
         end
     end
@@ -4212,13 +7955,24 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     local metaName  = base .. ".meta.json"
     local duration  = newestT - t0
     local header = {
-        format        = "ROCORDER/3",
+        format        = REC_FORMAT,
+        formatMajor   = 4,
+        -- An IR clip is written WITHOUT the `unchanged` elision: the ring
+        -- buffer holds pre-rendered, self-contained entity rows, so a clip can
+        -- never reference a pose that fell out of the window before it was
+        -- saved. That costs the clip 16.797% of its part-columns (MEASURED on
+        -- Rivals) and buys the guarantee that any window is decodable alone.
+        requiredFeatures = { "frame/4", "slots/1", "presence/1" },
         recorder      = ROCORDER_VERSION,
         placeId       = game.PlaceId,
         placeName     = placeName,
         jobId         = game.JobId,
         startedAt     = os.time(),
         tickRate      = cfg.TICK_RATE,
+        tickRateMeaning = "requested sampling ceiling; see meta.achievedHz",
+        frameCadence  = "distinct-samples-only",
+        timeBase      = "sample-clock-seconds-since-clip-start",
+        timePrecision = 4,
         posPrecision  = cfg.POS_PRECISION,
         rotPrecision  = cfg.ROT_PRECISION,
         captureMode   = "parts-posquat",
@@ -4226,18 +7980,135 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
         metaFile      = metaName,
         source        = "instant-replay",
         clipSeconds   = duration,
+        -- A clip carries NO `#R` / `#O`: the ring buffer stores rendered rows,
+        -- not the transitions that produced them, so synthesising them at save
+        -- time would be inference dressed as a record. `annotations` says
+        -- exactly which tags this file can contain. [2.3.0/POLICY]
+        annotations   = { "M" },
+        capturePolicy = _capturePolicy(cfg),
+        streaming     = _streamingReport(nil),
         columns       = { "px","py","pz","qx","qy","qz","qw" },
         cameraColumns = { "px","py","pz","qx","qy","qz","qw","fov" },
         roster        = roster,
     }
 
     local lines = { HttpService:JSONEncode(header) }
-    local tFmt = "t=%." .. cfg.POS_PRECISION .. "f"
+    -- In-band declarations, synthesised from the (already time-shifted)
+    -- rigData, so a clip is exactly as self-describing and as recoverable as a
+    -- live recording.
+    local function rc(tag, obj)
+        local ok, js = pcall(function() return HttpService:JSONEncode(obj) end)
+        if ok then lines[#lines + 1] = "#" .. tag .. " " .. js end
+    end
+    -- ============================================================
+    -- SLOT DECLARATIONS ARE EMITTED LAZILY, AT THE WIDTH EACH FRAME USED.
+    --
+    -- This used to be one `#P` per revision carrying `rv.parts` — and
+    -- `rv.parts` is a LIVE REFERENCE to `entry.rig.parts`, which
+    -- `_appendNewParts` grows in place roughly once a second. So the clip
+    -- declared the width at SAVE time while its buffered rows were rendered by
+    -- `_entityRecord` at PUSH time, with an EMPTY presence bitmap whenever
+    -- nothing was absent — i.e. "all N declared slots are present". Any entity
+    -- that gained a part inside the ring-buffer window therefore produced rows
+    -- carrying fewer poses than the declaration asked for, and the whole clip
+    -- was refused at its FIRST frame.
+    --
+    -- MEASURED 2026-08-15, on a clip built to the exact shape this function
+    -- wrote (6 slots at push, 8 declared at save): v4codec's reference decoder
+    -- "bitmaps ask for 8 poses, the line carries 6"; mvp/hub/rec_window.py
+    -- raised RecFormatError on frame 0; validate_live.py reported "no frames at
+    -- all". Under /3 the same clip merely had a narrow row and still imported.
+    --
+    -- The buffered record still carries its own width (`e.n`, set by
+    -- _entityRecord at push time), so the width is recoverable exactly. A later
+    -- `#P` for the same (u, r) supersedes/extends the earlier one, which is
+    -- already how mid-recording appends reach the stream.
+    -- ============================================================
+    local partsOf, declaredN = {}, {}
+    for uidStr, p in pairs(rigData.players) do
+        local uidN = tonumber(uidStr) or p.userId
+        for ri, rv in ipairs(p.revisions or {}) do
+            local r = rv.rev or (ri - 1)
+            partsOf[uidN .. "/" .. r] = rv.parts or {}
+            rc("E", { u = uidN, r = r, t = rv.fromT or 0,
+                      k = p.kind
+                          or ((uidN == VIEWMODEL_UID) and "viewmodel" or "player"),
+                      rt = rv.rigType, n = p.name, d = p.displayName,
+                      src = rv.sourcePath or p.subjectPath })
+            if rv.joints and #rv.joints > 0 then
+                rc("J", { u = uidN, r = r, t = rv.fromT or 0, j = rv.joints })
+            end
+            if rv.toT ~= nil then rc("C", { u = uidN, r = r, t = rv.toT }) end
+        end
+    end
+    -- Declare slots [have+1 .. want] for (u, r), straight before the frame line
+    -- that references them. `all` may be short (or absent) if the clip window
+    -- filter dropped the revision this uid was on; a placeholder keeps the file
+    -- decodable and self-describing instead of silently unreadable.
+    local function declareUpTo(uidN, r, want, tRel)
+        local key = uidN .. "/" .. r
+        local have = declaredN[key] or 0
+        if want <= have then return end
+        local all = partsOf[key] or {}
+        local ps = {}
+        for i = have + 1, want do
+            ps[#ps + 1] = all[i] or {
+                name = "slot" .. tostring(i - 1), className = "Part",
+                shape = "Block", size = { 1, 1, 1 }, color = { 0.5, 0.5, 0.5 },
+                transparency = 0,
+            }
+        end
+        rc("P", { u = uidN, r = r, t = tRel, f = have, p = ps })
+        declaredN[key] = want
+    end
     for _, f in ipairs(kept) do
-        local row = { fmt(tFmt, f.t - t0) }
-        for i = 1, #f.snapshot do row[#row + 1] = f.snapshot[i] end
+        local sl = f.slots or 1
+        local tRel = f.t - t0
+        for i = 1, #f.snapshot do
+            local e = f.snapshot[i]
+            if not e.cam and e.uid and e.n and e.n > 0 then
+                declareUpTo(e.uid, e.rev or 0, e.n, math.max(0, tRel))
+            end
+        end
+        -- Every row in a clip is `e.full` — presence bitmap only, every present
+        -- slot spelled out, nothing elided — so every clip frame IS a keyframe
+        -- and must say so. Session:writeFrame already marks every frame "!"
+        -- when ELIDE_UNCHANGED is off, for exactly this reason; the clip writer
+        -- did not, so a clip carried ZERO keyframes, which validate_live.py
+        -- hard-fails and which defeats the hub's seek-to-the-nearest-keyframe
+        -- window builder.
+        local row = { ((sl > 1) and fmt("F%.4f*%d", tRel, sl)
+                                 or fmt("F%.4f", tRel)) .. "!" }
+        for i = 1, #f.snapshot do
+            local e = f.snapshot[i]
+            row[#row + 1] = e.cam or e.full
+        end
         lines[#lines + 1] = table.concat(row, ";")
     end
+
+    -- #M end marker. Its ABSENCE is the format's "this recording was
+    -- interrupted" signal (see the #M row in the record table and rec_recover),
+    -- and the clip writer emitted none — so every clip's own `.meta.json` said
+    -- complete=true while its `.rec` said interrupted, and rec_recover.py
+    -- reported RECOVERED-from-an-interrupted-stream on a file that had been
+    -- written whole in a single writefile call.
+    local clipSlots = 0
+    for _, f in ipairs(kept) do clipSlots = clipSlots + (f.slots or 1) end
+    rc("M", {
+        format      = META_FORMAT,
+        recFile     = recName,
+        recFormat   = REC_FORMAT,
+        recorder    = ROCORDER_VERSION,
+        source      = "instant-replay",
+        frameCount  = #kept,
+        slotCount   = clipSlots,
+        padSlots    = clipSlots - #kept,
+        keyFrames   = #kept,
+        durationSec = duration,
+        complete    = true,
+        completeBasis = "an IR clip is written in one writefile call; there is "
+                     .. "no window in which it can be half-written",
+    })
 
     local body = table.concat(lines, "\n") .. "\n"
     local ok1, err1 = pcall(writefile, folder .. "/" .. recName, body)
@@ -4247,8 +8118,17 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
     if not ok2 then return nil, "writefile .rig failed: " .. tostring(err2) end
 
     -- meta sidecar (so the clip appears with full info in the Files tab)
+    local nSlots = 0
+    for _, f in ipairs(kept) do nSlots = nSlots + (f.slots or 1) end
     local meta = {
-        format      = "ROCORDER-META/1",
+        format      = META_FORMAT,
+        recFormat   = REC_FORMAT,
+        complete    = true,
+        completeBasis = "an IR clip is written in one writefile call; there is "
+                     .. "no window in which it can be half-written",
+        slotCount   = nSlots,
+        padSlots    = nSlots - #kept,
+        achievedHz  = duration > 0 and (#kept / duration) or 0,
         recFile     = recName,
         recorder    = ROCORDER_VERSION,
         placeId     = game.PlaceId,
@@ -4264,7 +8144,11 @@ function Replay:save(folder, cfg, rigData, lastSeconds)
         sources     = {
             playerParts = cfg.SRC_PLAYER_PARTS and true or false,
             camera      = cfg.SRC_CAMERA      and true or false,
+            viewmodel   = cfg.CAPTURE_VIEWMODEL ~= false,
+            subjects    = cfg.SRC_SUBJECTS ~= false,
         },
+        capturePolicy = _capturePolicy(cfg),
+        streaming   = _streamingReport(nil),
     }
     pcall(writefile, folder .. "/" .. metaName, HttpService:JSONEncode(meta))
 
@@ -4333,7 +8217,28 @@ function rec:Start()
             }
         end
     end
-    self.session:writeHeader(roster)
+    -- The Session needs the Tracker to report discovery / streaming state into
+    -- the health records and the meta sidecar. Set BEFORE writeHeader.
+    self.session.tracker = self.tracker
+    -- Force a discovery pass on the next tick rather than waiting out
+    -- DISCOVER_INTERVAL, so a short recording still contains subjects.
+    self.tracker.scanAt = 0
+    -- `scanStats` is nil on the very first Start of a session — the walk is
+    -- async and has not run yet. The header then carries the half of the
+    -- streaming report that IS known at t=0 (players in server vs characters
+    -- visible) and the meta sidecar, rewritten every HEALTH_INTERVAL and again
+    -- at Stop, carries the resolved-rig reconciliation. Saying "not yet known"
+    -- by omission beats stamping a zero that reads like a measurement.
+    self.session:writeHeader(roster, self.tracker.scanStats)
+    -- fix 4, half 1: the meta sidecar now exists from the FIRST moment, marked
+    -- incomplete. If the client crashes, alt-F4s or is kicked, this file stays
+    -- on disk saying so, and rec:GetRecordings surfaces it. v3 wrote nothing
+    -- until Stop, so a crashed 863 MB recording listed as an ordinary one.
+    self.session:writeMeta(false)
+    -- fix 4, half 2: the Tracker survives across recordings (Instant Replay),
+    -- so every currently-tracked entity must be re-declared into THIS file.
+    self.tracker:redeclareAll()
+    self.session.healthAt = os.clock()
     self.lastFlushAt = os.clock()
     if self.session.debugEnabled then
         local rs = {}
@@ -4372,6 +8277,10 @@ local function collectAssetIds(rig, set, kinds)
     end
     for _, p in ipairs(rig.parts) do
         add(p.meshId, "mesh"); add(p.textureId, "image"); add(p.colorMap, "image")
+        add(p.normalMap, "image"); add(p.metalnessMap, "image")
+        add(p.roughnessMap, "image")
+        add(p.cageMeshId, "mesh"); add(p.wrapTargetCage, "mesh")
+        add(p.referenceMeshId, "mesh")
         if p.decals then for _, d in ipairs(p.decals) do add(d.texture, "image") end end
     end
     if rig.clothing then
@@ -4665,25 +8574,89 @@ function rec:Stop()
     if not self.session then return end
     local s = self.session
     self.session = nil
+    -- Final in-band records BEFORE the last flush, so the .rec is
+    -- self-sufficient: anything that reads only the .rec gets the same health
+    -- and completion story the meta sidecar tells.
+    local finalT = s:elapsed()
+    self.tracker:drainDeclarations(s:recordSink())
+    s:writeHealth(finalT)
+    s:writeRecord("M", s:buildMeta(true))
     s:flush()
     -- only include players actually seen during THIS recording (the tracker
     -- persists across sessions for Instant Replay)
     local data, nPlayers = self.tracker:rigData(s.filename, s.startClock)
     s:writeRig(data)
-    s:writeMeta()
+    s:writeMeta(true)
     self:_invalidateRecordingsCache()
     if s.debugEnabled then
-        s:debugLog(fmt("STOP after %.2fs: ticks=%d stalls=%d gaps=%d rigPlayers=%d",
-            s:elapsed(), s.tickCount, s.stallCount, s.gapCount, nPlayers))
+        s:debugLog(fmt("STOP after %.2fs: frames=%d slots=%d pad=%d "
+            .. "achieved=%.4fHz declared=%dHz stalls=%d gaps=%d flushFail=%d "
+            .. "rigPlayers=%d",
+            finalT, s.tickCount, s.slotCount, s.padSlots,
+            finalT > 0 and (s.tickCount / finalT) or 0, s.cfg.TICK_RATE,
+            s.stallCount, s.gapCount, s.flushFailures, nPlayers))
+        s:debugLog(fmt("STOP tick skew (G15): n=%d mean=%.4fs max=%.4fs "
+            .. "hist(<5,<10,<20,<40,<80,<160,<320,<640,<1280,>=1280 ms)=%s",
+            s.skewN, s.skewN > 0 and (s.skewSum / s.skewN) or 0, s.skewMax,
+            table.concat(s.skewHist, "/")))
         for uid, e in pairs(self.tracker.tracked) do
             if e.lastSeenClock and e.lastSeenClock >= s.startClock then
-                s:debugLog(fmt("  uid=%d (%s) ticks=%d culled=%d parts=%d joints=%d",
-                    uid, e.rig.name, e.ticks, e.culledTicks, #e.rig.parts, #e.rig.joints))
+                s:debugLog(fmt("  uid=%d (%s) kind=%s ticks=%d culled=%d "
+                    .. "parts=%d joints=%d scope(in/out)=%d/%d",
+                    uid, e.rig.name,
+                    e.subjectKind or (e.isViewmodel and "viewmodel" or "player"),
+                    e.ticks, e.culledTicks, #e.rig.parts, #e.rig.joints,
+                    e.scopeEnters or 0, e.scopeExits or 0))
             end
+        end
+        -- [2.3.0/DISCOVER] + [2.3.0/STREAM] final report. REPORTED, not
+        -- silently absorbed: the whole point of the reconciliation is that a
+        -- recording which saw fewer rigs than the world holds says so.
+        local tr = self.tracker
+        local ss = tr.scanStats
+        s:debugLog(fmt("STOP discovery: scans=%d lastScanMs=%.1f "
+            .. "subjectsTracked=%d overCapTicks=%d originBlindTicks=%d",
+            tr.scanCount or 0, tr.scanMs or 0, tr.subjectsSeen or 0,
+            tr.subjectsCapped or 0, tr.originUnreadableTicks or 0))
+        if ss then
+            s:debugLog(fmt("STOP subjects: humanoids=%d nonPlayer=%d "
+                .. "rigsResolved=%d rigsEmpty=%d rigsOversize=%d "
+                .. "rigsUNRESOLVED=%d reconcile=%s",
+                ss.humanoids or 0, ss.humanoidsNonPlayer or 0,
+                ss.rigsResolved or 0, ss.rigsEmpty or 0, ss.rigsOversize or 0,
+                ss.rigsUnresolved or 0, tostring(ss.rigsReconcile)))
+            if (ss.rigsUnresolved or 0) > 0 then
+                s:debugLog(fmt("*** %d rig(s) COULD NOT BE RESOLVED. This "
+                    .. "recording contains fewer rigs than the world reports. "
+                    .. "StreamingEnabled=%s. This is not silent: it is here, "
+                    .. "in .meta.json streaming.rigsUnresolved, and in #H.",
+                    ss.rigsUnresolved,
+                    tostring((_streamingReport(nil) or {}).enabled)))
+            end
+            if (ss.oversize or 0) > 0 then
+                s:debugLog(fmt("*** %d subject(s) REFUSED for exceeding "
+                    .. "MAX_SUBJECT_PARTS=%d; largest was %d parts at %s",
+                    ss.oversize, s.cfg.MAX_SUBJECT_PARTS or 0,
+                    ss.oversizeMaxParts or 0, tostring(ss.oversizeWorst)))
+            end
+            if ss.rigsReconcile == false then
+                s:debugLog("*** RIG RECONCILIATION FAILED: the buckets do not "
+                    .. "add up to the non-player Humanoid count. The subject "
+                    .. "counts in this file are a LOWER BOUND — say so.")
+            end
+        else
+            s:debugLog("STOP subjects: no discovery pass completed "
+                .. "(SRC_SUBJECTS off, or the recording was shorter than one "
+                .. "DISCOVER_INTERVAL). NOT the same as 'found nothing'.")
         end
         s:flushDebug()
     end
-    notify("ROCORDER", fmt("Saved %d ticks -> %s", s.tickCount, s.filename), 4)
+    -- The toast now states the ACHIEVED rate next to the requested one. A
+    -- session that delivered 19 Hz against a 30 Hz request can no longer look
+    -- like a clean 30 Hz session anywhere in the product.
+    notify("ROCORDER", fmt("Saved %d frames @ %.1f Hz (asked %d Hz) -> %s",
+        s.tickCount, finalT > 0 and (s.tickCount / finalT) or 0,
+        s.cfg.TICK_RATE, s.filename), 4)
     _G.ROCORDER_CURRENT_DBG = nil
     self:_downloadAssets(s)
     self:_signalUI()
@@ -4805,7 +8778,20 @@ function rec:GetRecordings()
             isClip      = (header and header.source == "instant-replay")
                         or (meta and meta.source == "instant-replay") or false,
             hasMeta     = meta ~= nil,
+            -- 2.0.0 / fix 4: a recording that was interrupted is now VISIBLE
+            -- here instead of listing as an ordinary one and dying at import.
+            -- The meta sidecar exists from Start, so `complete == false` means
+            -- "Stop never ran"; `hasRig == false` means the part tables are
+            -- only in the .rec and rec_recover.py must rebuild them.
+            recFormat   = (meta and meta.recFormat) or (header and header.format),
+            achievedHz  = meta and meta.achievedHz or nil,
+            padSlots    = meta and meta.padSlots   or nil,
+            hasRig      = (isfile and isfile(dir .. "/" .. base .. ".rig.json")) and true or false,
+            complete    = meta and (meta.complete == true) or false,
         }
+        -- v3 recordings have no `complete` field at all. Do not report them as
+        -- incomplete: they predate the flag. `null` means "not read".
+        if meta and meta.complete == nil then info.complete = nil end
         if not info.placeName and info.placeId then
             info.placeName = lookupGameName(info.placeId)
         end
@@ -5053,41 +9039,101 @@ rec.conns.heartbeat = RunService.Heartbeat:Connect(function()
 
     if now >= rec.nextTickAt then
         local debugLog = s and s.debugEnabled and function(m) s:debugLog(m) end or nil
+
+        -- ============================================================
+        -- G15 — ONE CLOCK.
+        -- v3 stamped a frame with `rec.nextTickAt - startClock` (the SCHEDULED
+        -- slot time) while every lifetime, every partSpan and every life
+        -- boundary used `now - startClock` (the ACTUAL heartbeat time), across
+        -- 8 call sites. Under catchup those diverge by however late the client
+        -- was — bounded only by MAX_CATCHUP_SEC = 5 s — and the divergence is
+        -- largest exactly when the client is struggling.
+        -- Both are now `sampleT`. `skew` is the quantity that used to hide the
+        -- difference, and it is now MEASURED on every tick.
+        -- ============================================================
+        local scheduled = rec.nextTickAt
+        local skew      = now - scheduled
+        local sampleT   = s and (now - s.startClock) or (now - rec.scriptStart)
+
+        -- [2.3.0/DISCOVER] Kick the world walk if it is due. This only SPAWNS
+        -- the coroutine; the walk yields every 2,000 instances and its result
+        -- is applied on a later tick inside Tracker:snapshot, so a full
+        -- workspace scan can never land inside a sample.
+        rec.tracker.currentT = sampleT
+        rec.tracker:discoverTick(cfg, rec.encode, debugLog)
+
         -- assemble snapshot from each enabled source
         local snapshot = {}
-        if cfg.SRC_PLAYER_PARTS then
-            -- Pass the session-relative current time so _rebuildRefs can
-            -- timestamp life boundaries the same way frames are timestamped.
-            -- Without a live session (e.g. IR-only mode), fall back to
-            -- script-clock-relative so IR save can still write a sensible
-            -- toT/fromT.
-            rec.tracker.currentT = s and (now - s.startClock)
-                or (now - rec.scriptStart)
-            local players = rec.tracker:snapshot(cfg, rec.encode, debugLog)
-            for i = 1, #players do snapshot[#snapshot + 1] = players[i] end
+        -- 2.3.0: subjects and the viewmodel are their own sources. Before this,
+        -- turning "Player parts" off silently turned the viewmodel off too,
+        -- because Tracker:snapshot — which owns all three — was only reached
+        -- through that one flag.
+        if cfg.SRC_PLAYER_PARTS or cfg.SRC_SUBJECTS ~= false
+           or cfg.CAPTURE_VIEWMODEL ~= false then
+            local rows = rec.tracker:snapshot(cfg, rec.encode, debugLog)
+            for i = 1, #rows do snapshot[#snapshot + 1] = rows[i] end
         end
         if cfg.SRC_CAMERA then
             local camStr = captureCameraStr(rec.encode, cfg.POS_PRECISION)
-            if camStr then snapshot[#snapshot + 1] = camStr end
+            if camStr then snapshot[#snapshot + 1] = { cam = camStr } end
         end
+
+        -- ============================================================
+        -- G2 — ONE FRAME PER REAL SAMPLE.
+        -- v3's catchup loop wrote the SAME snapshot into EVERY tick slot that
+        -- had come due. On the Rivals session that made 36.028% of the frames
+        -- byte-identical duplicates (311,831,772 B, 36.10% of the file) and
+        -- turned a declared 30 Hz into 19.1925 Hz of distinct samples.
+        --
+        -- What 30 Hz MEANS in /4: a sampling CEILING, not a delivery promise.
+        -- A Heartbeat handler cannot produce a second sample inside one
+        -- rendered frame, so "fresh snapshot per tick" is not achievable at
+        -- all below TICK_RATE fps — the only real choice was pad or don't pad.
+        -- /4 does not pad. It advances the ladder, counts the slots skipped,
+        -- and writes ONE frame carrying `*<slots>`, so a consumer that wants
+        -- v3's fixed 30 Hz grid can reconstruct it EXACTLY and one that wants
+        -- real samples just reads them.
+        -- ============================================================
         local maxCatchup = math.ceil(cfg.MAX_CATCHUP_SEC / rec.tickInterval)
-        local filled = 0
-        while now >= rec.nextTickAt and filled < maxCatchup do
-            if s then s:writeFrame(rec.nextTickAt - s.startClock, snapshot) end
-            if cfg.IR_ENABLED and rec.replay then
-                rec.replay:push(rec.nextTickAt - rec.scriptStart, snapshot)
-            end
+        local slots = 0
+        while now >= rec.nextTickAt and slots < maxCatchup do
             rec.nextTickAt = rec.nextTickAt + rec.tickInterval
-            filled += 1
+            slots += 1
         end
+        if slots < 1 then slots = 1 end
+
+        if s then
+            s:noteSkew(skew)
+            if cfg.LOG_TICK_SKEW then
+                s:debugLog(fmt("tick t=%.4f slot=%.4f skew=%+.4f slots=%d",
+                    sampleT, scheduled - s.startClock, skew, slots))
+            end
+            -- Declarations FIRST: a slot must exist in the stream before any
+            -- frame line references it.
+            rec.tracker:drainDeclarations(s:recordSink())
+            s:writeFrame(sampleT, snapshot, slots)
+            if now - s.healthAt >= (cfg.HEALTH_INTERVAL or 5.0) then
+                s.healthAt = now
+                s:writeHealth(sampleT)
+                -- Rewrite the (still complete=false) meta sidecar so the Files
+                -- tab shows a live recording's real size / rate, and so a crash
+                -- leaves a meta that is at most HEALTH_INTERVAL seconds stale
+                -- instead of no meta at all. ~1 KB per write.
+                s:writeMeta(false)
+            end
+        end
+        if cfg.IR_ENABLED and rec.replay then
+            rec.replay:push(now - rec.scriptStart, snapshot, slots)
+        end
+
         if now >= rec.nextTickAt then
             local lost = now + rec.tickInterval - rec.nextTickAt
             if s then
                 s.gapCount += 1
                 s:debugLog(fmt(
-                    "*** GAP CREATED: catchup cap hit (filled %d frames), " ..
-                    "jumped %.2fs forward (≈%d frames lost)",
-                    filled, lost, math.floor(lost * cfg.TICK_RATE + 0.5)))
+                    "*** GAP CREATED: catchup cap hit (one sample stood for %d "
+                 .. "slots), jumped %.2fs forward (≈%d slots dropped entirely)",
+                    slots, lost, math.floor(lost * cfg.TICK_RATE + 0.5)))
             end
             rec.nextTickAt = now + rec.tickInterval
         end
@@ -6158,27 +10204,44 @@ local function buildFilesView(parent)
                 Size = UDim2.new(1, -56, 0, 18),
                 TextXAlignment = Enum.TextXAlignment.Left,
                 TextTruncate = Enum.TextTruncate.AtEnd }, row)
-            if f.isClip then
-                local clipPill = mk("TextLabel", { Text = "CLIP",
+            -- 2.0.0 / fix 4: an interrupted recording is now labelled where the
+            -- user looks, instead of listing as an ordinary one and failing in
+            -- Blender ten minutes later. `complete == nil` is a pre-2.0 file
+            -- that predates the flag and is NOT reported either way.
+            local broken = (f.complete == false) or (f.hasRig == false)
+            if broken or f.isClip then
+                local pillText  = broken and "INCOMPLETE" or "CLIP"
+                local pillColor = broken and THEME.danger or THEME.accent
+                local pillW     = broken and 84 or 46
+                local pill = mk("TextLabel", { Text = pillText,
                     Font = THEME.fontBold, TextSize = 10,
-                    TextColor3 = THEME.accent, BackgroundColor3 = THEME.bg,
+                    TextColor3 = pillColor, BackgroundColor3 = THEME.bg,
                     BorderSizePixel = 0,
                     TextXAlignment = Enum.TextXAlignment.Center,
                     TextYAlignment = Enum.TextYAlignment.Center,
-                    Position = UDim2.new(1, -46, 0, 0),
-                    Size = UDim2.fromOffset(46, 18) }, row)
-                corner(clipPill, 4); stroke(clipPill, THEME.accent, 1)
+                    Position = UDim2.new(1, -pillW, 0, 0),
+                    Size = UDim2.fromOffset(pillW, 18) }, row)
+                corner(pill, 4); stroke(pill, pillColor, 1)
             end
 
-            -- duration · date
+            -- duration · date · achieved rate
             local duration = f.durationSec and humanDuration(f.durationSec)
                           or (f.hasMeta and "0s" or "?")
             local dateStr  = f.startedAt and os.date("%Y-%m-%d %H:%M", f.startedAt)
                           or "unknown date"
+            local rateStr = ""
+            if f.achievedHz then
+                rateStr = fmt("  \xE2\x80\xA2  %.1f Hz", f.achievedHz)
+                if f.padSlots and f.padSlots > 0 and f.frameCount and f.frameCount > 0 then
+                    rateStr = rateStr .. fmt(" (%.0f%% padded)",
+                        100 * f.padSlots / (f.frameCount + f.padSlots))
+                end
+            end
             mk("TextLabel", {
-                Text = duration .. "  \xE2\x80\xA2  " .. dateStr,
+                Text = duration .. "  \xE2\x80\xA2  " .. dateStr .. rateStr,
                 Font = THEME.fontMono, TextSize = 12,
-                TextColor3 = THEME.subtext, BackgroundTransparency = 1,
+                TextColor3 = (f.complete == false) and THEME.danger or THEME.subtext,
+                BackgroundTransparency = 1,
                 Position = UDim2.fromOffset(0, 22),
                 Size = UDim2.new(1, 0, 0, 16),
                 TextXAlignment = Enum.TextXAlignment.Left }, row)
@@ -6818,7 +10881,17 @@ function UI:_refreshStatus()
         ctl.recordBtn.Text = "Stop Recording"
         setButtonColors(ctl.recordBtn, THEME.danger, THEME.dangerHi)
         s.fields.time.Text = humanDuration(rec.session:elapsed())
-        s.fields.ticks.Text = fmt("%d / %s", rec.session.tickCount,
+        -- LIVE health, 2.0.0. The user used to get a dot and nothing else, so
+        -- a session delivering 19 Hz against a 30 Hz request looked exactly
+        -- like a clean one until Blender failed. Now the achieved rate is on
+        -- screen while it happens, and it says PADDED when it is behind.
+        local el  = rec.session:elapsed()
+        local ach = el > 0 and (rec.session.tickCount / el) or 0
+        local want = rec.session.cfg.TICK_RATE
+        s.fields.ticks.Text = fmt("%d f · %.1f/%d Hz%s · %s",
+            rec.session.tickCount, ach, want,
+            (rec.session.padSlots > 0)
+                and fmt(" · PADDED %d", rec.session.padSlots) or "",
             humanBytes(rec.session.bytesWritten + 0))
     elseif rec.cfg.IR_ENABLED then
         s.dot.BackgroundColor3 = THEME.accent

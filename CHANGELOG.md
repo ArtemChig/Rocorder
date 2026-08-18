@@ -9,6 +9,575 @@ The current version is the same string across `rocorder.lua`
 (`ROCORDER_VERSION`), `xeno_loader.lua` (`ROCORDER_LOADER_VERSION`), and the
 Blender add-on's `bl_info["version"]` / `ROCORDER_VERSION`.
 
+## 2.1.5-alpha — 2026-08-18 (Blender add-on only)
+
+- **An asset saved as a gzip stream is now decompressed instead of being
+  reported as a saved error page.** The recorder writes the HTTP body
+  verbatim, so an asset served with `Content-Encoding: gzip` lands on disk as
+  a gzip stream under a `.png` / `.mesh` name. Blender answers *unknown
+  file-format* for the images — and `bpy.data.images.load` does **not** raise,
+  it returns a 0×0 image, so the material quietly went flat colour. Meshes
+  were worse: the `data[:8] == "version "` test fails on a gzip stream, so a
+  perfectly good mesh was classified `saved_error_page` — *"the recorder saved
+  a 401 body as an asset"* — and reported as a credential problem.
+  `AssetFetcher._ungzip` now normalises at `_download`, the single point both
+  meshes and images are read through; it returns the original path on any
+  failure and only diverts when the first two bytes are exactly `1f 8b`.
+  MEASURED on one 60-character Rivals recording: **73 assets were gzip**, mesh
+  fallbacks **117 → 82**, `saved_error_page` **38 → 0**, vertices **383,538 →
+  516,652**, images **64 → 92**. The 78 `auth_401` did not move — those are a
+  genuine credential constraint.
+- **New counters `gzip_unwrapped` / `gzip_bad`**, printed on the `assets:`
+  summary line, with a separate loud line when a gzip asset will not
+  decompress. A recovery nobody counts is the same defect as a substitution
+  nobody counts.
+- Reason-code documentation in the README goes from 5 codes to the **13** the
+  importer can actually emit, grouped by where the failure happened.
+
+> **Gap, stated rather than back-filled:** versions **2.1.0 through
+> 2.1.4-alpha** were shipped without an entry here. Their record is the marker
+> index in `blender_addon/rocorder_importer.py`'s header (`[2.1.0/WINDOW]` …
+> `[2.1.5/GZIPASSET]`, every symbol greppable and checked by
+> `evidence/replay/tools/verify_marker_index.py`) and the RO3D bundle's
+> `evidence/replay/WORKLOG.md`. This entry does not invent them.
+
+## 2.0.1-alpha — 2026-08-15
+
+- **Instant Replay clips were unreadable whenever a tracked entity gained a
+  part inside the ring-buffer window** — the common case, since the mid-life
+  append scan runs about once a second. `Replay:save` declared each revision's
+  slots once, from `rv.parts`, which is a live reference to `entry.rig.parts`
+  and therefore carried the width at SAVE time, while the buffered rows had
+  been rendered at PUSH time with an empty presence bitmap meaning "all
+  declared slots present". The clip was refused at its first frame by the
+  reference decoder, by the RO3D hub, and by `validate_live.py`. Slots are now
+  declared lazily, at the width each frame actually used, immediately before
+  the frame that references them.
+- IR clip frames are now marked `!`. Every clip row is written in full (no
+  `unchanged` elision), so every clip frame is a keyframe and must say so —
+  without it a clip carried zero keyframes, which defeats seek-to-keyframe
+  window building and is a hard failure in the validator.
+- IR clips now carry an `#M` end record. Its absence is the format's
+  "this recording was interrupted" signal, so every clip previously contradicted
+  its own `.meta.json`, which said `complete: true`.
+
+## 2.0.0-alpha — 2026-08-14 — **BREAKING: `ROCORDER/4`**
+
+Full write-up, with every measurement and the exact live-validation steps:
+`RO3D/RO3D Bundle/evidence/replay/RECORDER_V2.md`.
+
+**This bump is major because a `ROCORDER/3` reader must refuse the new files,
+and does.** CLAUDE.md says to pause and confirm before a major; the user was
+away with standing instructions to make the call, write down the reasoning and
+the rejected alternative, and continue. The alternative — keeping `/3` and
+adding identity in a side channel — was **rejected on a measurement**: the
+distance-based order-preserving DP repair over a `/3` file moved the pop rate
+7.4597% → 7.4685%, i.e. it does not work, because the transient parts sit
+*inside* the character. Identity has to be emitted at capture, and emitting it
+changes the grammar.
+
+All three version strings are in sync per CLAUDE.md: `rocorder.lua`,
+`xeno_loader.lua` and the add-on's `bl_info` / `ROCORDER_VERSION` all read
+`2.0.0-alpha`. **The add-on still reads `ROCORDER/3` only** — that is
+deliberate, it is the loud failure the format bump exists to produce, and its
+error message now names the fix instead of saying "re-record". Convert with
+`evidence/replay/recorder_v2/v4_to_v3.py` (byte-exact against the original `/3`
+payloads) and import the `__as_v3` folder. The RO3D hub
+(`evidence/replay/mvp/hub/rec_window.py`) reads **both** and refuses anything
+else.
+
+- **Per-column part identity.** Every frame column is now keyed on
+  `(uid, revision, slot)` and every frame carries a base64url **presence
+  bitmap** over that revision's slot table. A part appearing or disappearing
+  mid-recording can no longer shift the columns after it. Measured cost on the
+  863.8 MB Rivals session: **+0.364 B/part/frame (+0.60%)**; an explicit id
+  column would have cost +2.618 B/part/frame (+4.34%), 7.19× more. The slot
+  table is per-revision, not per-entity: 27.1 slots/revision vs 173.4
+  slots/player = a 4-byte bitmap instead of 22.
+- **A destroyed part is now ABSENT, not a stale pose re-emitted forever.** v3
+  wrote `entry.last[i]` for a part that no longer existed (2,080 "LOST (using
+  cache)" events in the Rivals session, logged only to the debug file).
+- **No more duplicate frames.** The catchup loop wrote one snapshot into every
+  due tick slot — 36.028% of the Rivals frames were byte-identical padding,
+  311,831,772 B, and a declared 30 Hz delivered 19.1925 Hz. One frame per real
+  sample now, carrying `*<k>` for the slots it stands for, so the old fixed
+  grid is still exactly reconstructable. `TICK_RATE` is documented as a
+  sampling **ceiling**; the achieved rate is written into the file, the meta
+  sidecar, the Stop toast, the debug log, the Files tab and the live readout.
+- **One clock (G15).** Frame `t` used the *scheduled* tick time while every
+  lifetime used the *actual* heartbeat time, across 8 call sites; under catchup
+  they diverged by up to `MAX_CATCHUP_SEC`. Both are the sample clock now, and
+  the skew is measured every tick (count / mean / max / 10-bucket histogram) —
+  a magnitude no existing recording has ever recorded.
+- **Crash safety inverted back the right way.** Entities, part slots and joint
+  graphs are declared **in the append-only stream** (`#E` / `#P` / `#J` / `#C`),
+  so the `.rec` is prefix-valid: truncate it anywhere and
+  `recorder_v2/rec_recover.py` rebuilds `.rig.json` + `.meta.json` from it
+  alone. The meta sidecar is written at **Start** with `complete:false` and
+  refreshed every 5 s, so an interrupted recording is visible in the Files tab
+  (red **INCOMPLETE** pill) instead of dying at import.
+- **The joint graph no longer keys on `Instance.Name`.** `part0Slot` /
+  `part1Slot` are the identity; the names stay as display strings and now carry
+  the de-duplicated slot name, so they finally agree with `parts[].name`. An
+  endpoint outside the slot table records `-1` and is logged.
+- Frame timestamps are `%.4f`, no longer formatted with `POS_PRECISION`.
+- New advanced settings: `ELIDE_UNCHANGED` (default on — omit a pose identical
+  to the same slot's previous one; 16.797% of Rivals part-columns),
+  `KEYFRAME_SEC` (default 5 — a `!` frame a decoder can start at; +0.122%),
+  `LOG_TICK_SKEW` (default off), `HEALTH_INTERVAL` (default 5 — in-band `#H`).
+- Net on the reference session: **863,755,011 B → 470,079,359 B (1.837×),
+  60.328 → 32.832 B per part-column**, with the whole `/3` file reproducible
+  from it byte for byte (20,062 / 20,062 frames, 0 mismatches).
+
+## 1.42.4-alpha — 2026-07-19
+
+- **Fix: garment placed via its EXACT captured frame.** The importer placed
+  engine-wrapped garments through the accessory re-anchor guess (offset from
+  the nearest body part), which can shift/rotate the whole mesh; it now uses
+  the recorder's saved `bindCFrame` (root-normalized like the body's bind
+  stance), with the guess kept only as a logged fallback. Re-import — no
+  re-record.
+- New `probe_fitprops.lua`: dumps the fit-modifying wrap properties we may be
+  dropping (BindOffset, ShrinkFactor, Puffiness, Offset, MaxSize, per-part
+  WrapTarget.Stiffness).
+
+## 1.42.3-alpha — 2026-07-19
+
+- **Found why the last import "went backwards": a save race, measured to the
+  second.** The 4.8 s recording wrote rig.json at :20; the engine-wrapped
+  garment finished at :21 — its pointer missed the rig, and the importer
+  silently fell back to the OLD wrap reconstruction (the stringy-sleeve code
+  from 5 patches ago). The new pipeline itself worked: RigAttachment joints
+  → analytic 0° rest pose → engine wrap with labels, all on disk.
+- Recorder: save now waits (bounded 8 s) for in-flight garment captures; the
+  capture task also reports crashes instead of dying silently.
+- Importer: **self-heals** the race (finds the deterministically-named capture
+  even without the pointer, guarded by a topology match) and the
+  reconstruction fallback is now LOUD — a missing engine capture can never
+  masquerade as the new pipeline again.
+
+## 1.42.2-alpha — 2026-07-19
+
+- **Removed all body-hiding under layered clothing** (the `ROCORDER_HSR` mask
+  modifier, its vertex groups, and the "Hide body under layered clothing"
+  import option) — per user direction: it worked poorly and masked the wrong
+  problem. The full body always imports.
+
+## 1.42.1-alpha — 2026-07-19
+
+- **Jointless rigs get a true rest pose: joints derived from RigAttachments.**
+  Confirmed on real data: some games (CAC) animate characters with ZERO
+  Motor6Ds, so the analytic rest had nothing to walk and fell back to an
+  animation snapshot ("walking rest pose", garment wrapped mid-stride). But
+  RigAttachments — the authored data Motor6Ds are built from (C0/C1 are
+  exactly the paired attachment CFrames) — ship with every R15-family body
+  part regardless of how the game animates it. When no Motor6Ds exist, the
+  recorder now derives the full joint set from paired `*RigAttachment`s,
+  fills `rig.joints` (so the importer's rest-pose math works too), and poses
+  the wrap clone analytically from them. Exact per-avatar rest, computed from
+  data, no waiting, game-agnostic. Push + re-record.
+- 1.42.0's outer-cage fix validated by measurement: capture extent grew
+  4.02×3.10×1.05 → 4.64×3.21×2.18, as predicted.
+
+## 1.42.0-alpha — 2026-07-19
+
+- **Layered clothing: the root cause of the "squeezed coat," found and fixed.**
+  The WrapDeformer pairs its cage against the sibling WrapLayer's BaseWrap cage
+  — the OUTER envelope (CageMeshId), not ReferenceMeshId. Every capture since
+  1.38 therefore commanded "collapse the garment's outer envelope onto the bare
+  skin," compressing the coat inward by its own thickness (pinched sleeves, no
+  collar rise, no back coverage). Proof: feeding the reference cage returned
+  the mesh shrunk by exactly one thickness (depth 0.92→0.68). The deformer cage
+  is now built as the outer cage's post-wrap position —
+  `outer[uv] + (bodyTarget[uv] − reference[uv])` — so the engine sees the true
+  wrap field (target − reference). Predicted, measurable outcome on the next
+  capture: garment extent grows by roughly the garment thickness
+  (~+0.2 X, +0.15 Y, +0.25 Z vs the 4.02×3.10×1.05 captures), collar and back
+  coverage restored. Push + re-record.
+
+## 1.41.2-alpha — 2026-07-19
+
+- **The "wait until still" hack is removed** (it observed the displayed pose
+  instead of capturing the rest pose — wrong by design; useless in real games).
+- **The rest pose is now computed analytically**: the wrap clone is posed from
+  the Motor6D chain with Transform = identity (`child = parent·C0·C1⁻¹`) —
+  exact, instant, independent of whatever animation is playing. The only wait
+  left is structural: a brief poll for the character's Motor6Ds to finish
+  assembling (ensure can fire mid-assembly — the source of `joints=0` rigs),
+  after which `rig.joints` is late-filled.
+- The analytic stance is emitted as `bindPose` (+ per-garment `bindCFrame`),
+  so the importer displays rest in the true rest pose. Jointless rigs fall
+  back to the recorded snapshot. Push + re-record.
+
+## 1.41.1-alpha — 2026-07-19
+
+- **Fix: rest pose captured mid-spawn animation ("running rest" at its
+  source).** The rig snapshot fires the moment a character appears — usually
+  mid-animation. The recorder now waits until the character is quasi-static
+  (3 s timeout), then re-snapshots all restCFrames from the settled stance —
+  the wrap, the rest display, and the rig share one neutral pose.
+- **Fix: garment tearing ("mess of vertices").** Wrap-derived skin labels flip
+  noisily at part boundaries; rigid 1.0 weights there tore the mesh under any
+  pose. The importer now smooths weights across the garment's own adjacency
+  (two passes, top-3 parts) — interiors stay rigid, boundaries blend.
+- Push + re-record for the recorder fix; the importer fix applies on re-import.
+
+## 1.41.0-alpha — 2026-07-19
+
+- **Layered clothing: wrap against the recorded skeleton itself (A/B-diagnosed
+  fix for "sleeves inside the arms / shoulders bare").** The bind twin — even
+  with live cage geometry — placed the cages on ITS skeleton, whose joint
+  positions differ from the recorded character (different bundle proportions),
+  so the engine fitted the coat to a compressed body. The twin is gone: the
+  wrap target is now the live character's cages placed at the rig's own
+  restCFrames — the wrap target IS the displayed body, by construction.
+- **Exact skinning from the wrap (fixes motion stretching).** During capture,
+  every garment vertex is labeled with the body part of its nearest cage
+  vertex; the importer weights each vertex rigidly to its true part — the same
+  skinning model the body uses. No more proximity-box smearing.
+- `.geom.json` for deformed garments gains `vparts`/`partNames`
+  (backward-compatible). **Push + re-record to use.**
+
+## 1.40.1-alpha — 2026-07-19
+
+- **Fix: garment wrapped against the wrong body.** Measured on real data: the
+  description-built twin has different proportions than the recorded character
+  (shoulders 3.00 vs 3.23, arms 1.40 vs 1.21 — games modify characters beyond
+  the description), so the engine fitted the coat to a body Blender never
+  displays (~500 verts interpenetrating). The wrap target is now built from
+  the LIVE character's cage assets and Size/MeshSize scales — the exact body
+  Blender displays — with only the bind-stance part placement taken from the
+  twin. Re-record to use.
+
+## 1.40.0-alpha — 2026-07-19
+
+- **Rest pose displays in bind stance (fixes "running rest pose" AND rest-time
+  garment deformation).** When the recording carries a `bindPose` (engine
+  twin), the importer overlays it as the display rest: body parts snap to the
+  clean 0° stance, accessories re-anchor to their nearest body part via
+  pose-invariant weld offsets — and the engine-wrapped garment lands at rest
+  with an identity transform, i.e. the RAW engine wrap, no blend-skinning
+  deformation at all. Animation is mathematically unchanged (the pose formula
+  cancels the rest pose). Importer-only — re-import the same recording.
+
+## 1.39.2-alpha — 2026-07-19
+
+- **Fix: garment invisible after import — the twin's accessory Handle never
+  attaches.** Even after the weld-settle wait, description-built twins leave
+  the garment Handle floating ~75 studs off-body, and a wrap cage built that
+  far from the mesh makes the engine deformation silently no-op (measured:
+  deformed verts stayed reference-shaped at the floating position → imported
+  out of view). The host garment is now always pinned at the LIVE garment's
+  torso-relative weld offset — deterministic, pose-invariant, independent of
+  the twin's accessory assembly. Re-record to use.
+
+## 1.39.1-alpha — 2026-07-19
+
+- **Fix: bind-twin garment froze mid-assembly, poisoning the wrap.** The
+  recorder anchored every twin part immediately; accessory welds hadn't placed
+  the garment Handles yet (measured: the coat Handle frozen 75 studs off-body),
+  so the wrap cage was built in a mispositioned frame — the stretching and
+  positioning errors. Now only the root is anchored, welds settle for ~0.35 s,
+  then everything freezes and the bind pose is snapshotted.
+- **Fix: the importer dropped `bindPose` when normalizing rig revisions** (the
+  same field-by-field passthrough trap the recorder had), so the garment was
+  placed by the legacy path — bind-shaped but rigidly stuck at the recorded
+  handle ("coat not running while the body is"). Passed through; bind-pose
+  skinning now actually engages (log shows "bind-pose skinned").
+- **Re-record to fix the capture side; the importer fix applies on re-import.**
+
+## 1.39.0-alpha — 2026-07-19
+
+- **Layered clothing: bind-pose wrap via an engine-built twin (breaks the pose
+  wall).** The wrap was being computed against whatever animation frame the
+  avatar was in at capture — a pose delta the wrap operator was never designed
+  for (creases, smeared sleeves, "running rest pose"). The recorder now builds
+  a twin of the avatar with `CreateHumanoidModelFromDescription` — the engine
+  assembles the same body, scales, and layered garments in the canonical
+  0° bind stance (probe-verified, works client-side even on joints=0 rigs) —
+  and runs the WrapDeformer capture against it. Pose-independent by
+  construction.
+- **Importer skins the bind-pose garment to the recorded skeleton** with exact
+  per-part rigid transforms (weights assigned in bind pose, where limbs are
+  cleanly separated). Falls back to the posed capture for rigs where the twin
+  can't be built.
+- `.rig.json` gains optional `bindPose` (per-part bind CFrames) and per-garment
+  `bindCFrame` (backward-compatible). **Re-record to use.**
+
+## 1.38.2-alpha — 2026-07-08
+
+- **Fix: engine-wrapped garments were computed against a different pose than
+  the one displayed.** The body cage was built from live part CFrames (grabbed
+  a beat after rig capture, mid-idle-animation) while the importer places
+  everything at the rig's restCFrames — so the wrap pose and the display pose
+  disagreed and the garment sat wrong/creased. The deformer cage is now built
+  from the SAME restCFrames the importer uses, making the wrap pose and the
+  imported rest pose identical by construction. Re-record to use.
+
+## 1.38.1-alpha — 2026-07-08
+
+- **Layered clothing engine capture: WORKING (probe-verified: coat extent
+  2.9→4.1, wrapping the avatar's arms).** 1.38.0 fed the WrapDeformer the
+  reference cage — but the deformer deforms from the part's own reference TO
+  the given cage, so displacement was zero and the mesh came back undeformed.
+  The recorder now BUILDS the deformer's cage as the body's shape: it reads
+  every WrapTarget cage live (scaled by `Size/MeshSize`, pose-snapshotted),
+  moves each reference-cage vertex to its exact canonical-UV body position via
+  an EditableMesh, and hands that to the WrapDeformer — the ENGINE then
+  computes the garment wrap and we save its result. Re-record to use.
+
+## 1.38.0-alpha — 2026-07-08
+
+- **Layered clothing: ENGINE-DEFORMED capture — the real geometry, no
+  reconstruction.** The recorder now clones each character (hidden, anchored,
+  scripts stripped), attaches a `WrapDeformer` to every layered garment with
+  its reference cage, and reads back
+  `WrapDeformer:CreateEditableMeshAsync()` — documented as "an EditableMesh
+  corresponding to the deformed parent mesh geometry", i.e. Roblox's own wrap
+  result. Probe-verified on a live client. Saved as
+  `deformed_<uid>_<part>.geom.json`; same topology as the authored garment, so
+  its textures/UVs apply unchanged.
+- **Importer prefers the engine-deformed mesh**: placed 1:1 at the Handle rest
+  CFrame (no refit, no cage math), soft-skinned to the body by proximity so it
+  animates. The wrap reconstruction remains only as a fallback for older
+  recordings.
+- `.rig.json` gains optional `deformedGeom` per part (backward-compatible).
+- **Re-record to use this** — the deformed meshes are captured at record time.
+
+## 1.37.0-alpha — 2026-07-07
+
+- **New: "Hide body under layered clothing" (default ON) — the Blender
+  equivalent of Roblox's Hidden Surface Removal.** The in-game/Blender A/B
+  showed the single biggest visual difference: in-game, body geometry under a
+  garment simply isn't drawn, while our import rendered it and it poked through
+  the clothing, visually shredding it. Body vertices covered by a fitted
+  garment are now hidden via a non-destructive Mask modifier (`ROCORDER_HSR` —
+  disable it on a body object to reveal the full body). The head is exempt so
+  facial layered items never punch holes in the face.
+- Soft multi-triangle binding was validated and REJECTED (6.9% degenerate vs
+  4.3% for the shipped hard bind + targeted relax) — evaluation unchanged.
+- Robustness: the wrap's harmonic fill now survives a partially cleared asset
+  cache (unmatched cage islands keep their reference shape instead of
+  exploding; body parts with missing cage files are skipped).
+
+## 1.36.6-alpha — 2026-07-07
+
+- **Layered clothing: surface-bind evaluation (sleeves finally follow the
+  arms).** The debug-cages view confirmed the deformed cage reproduces the
+  actual body, so garments are now bound to the reference cage surface
+  (barycentric + local-frame offset) and rebuilt on the deformed cage — the
+  garment keeps its thickness and rotates with the cage. The previous global
+  RBF averaged raw displacement vectors, which for the big slim→blocky morph
+  smeared sleeves outward. Measured: sleeve-to-arm alignment 20–37° → 15–17°,
+  median stretch 1.97 → 1.44, coat width now hugs the body (3.88 vs body 3.92).
+- Residual binding ambiguities at the armpits are Laplacian-relaxed locally
+  (validated: halves worst-case stretch without softening the garment).
+- Skin weights now come from the bound triangle's corners (smoother joints).
+
+## 1.36.5-alpha — 2026-07-07
+
+- **New import option: "Debug: import wrap cages."** For layered clothing,
+  additionally imports the raw wrap inputs as wireframe meshes in a
+  `<player>_DEBUG_cages` collection: the body's WrapTarget cage, each garment's
+  aligned reference (inner) cage, and the deformed cage (reference verts moved
+  to their matched body positions). Makes garment-fit problems visible instead
+  of guessable — e.g. how the reference cage's authored pose sits against the
+  recorded body pose.
+
+## 1.36.4-alpha — 2026-07-07
+
+- **Fix: layered garments were massively over-stretched — the shipped RBF solver
+  differed from the validated one.** 1.36.2 fitted the RBF by least squares over
+  all cage points; the long-range kernel makes that system ill-conditioned, the
+  weights explode, and the garment smears across 10+ studs (measured 61%
+  degenerate edges). Replaced with the standard square RBF interpolation system
+  (exact at centers + polynomial constraint) that the offline validation used —
+  1.8% degenerate on the same data. Importer-only; the dev loader picks it up
+  automatically.
+
+## 1.36.3-alpha — 2026-07-07
+
+- **New: dev auto-reload loader for the Blender add-on**
+  (`blender_addon/rocorder_dev_loader.py`). Install it once; it loads the real
+  importer straight from the repo and hot-reloads it within ~2 s whenever the
+  file changes — no more reinstalling or restarting Blender after importer
+  updates. The Blender-side twin of `xeno_loader.lua`. It auto-disables a
+  statically installed copy to avoid double registration.
+
+## 1.36.2-alpha — 2026-07-07
+
+- **Layered clothing: global RBF displacement field (fixes crumpled sleeves and
+  torn shoulders).** The k-nearest interpolation mixed torso and arm cage
+  displacements where those regions nearly touch, scattering the garment at the
+  shoulders/armpits (measured 4.7% degenerate edges). Replaced with a true
+  radial-basis-function solve over the cage correspondence — Roblox's documented
+  deformer approach — which is smooth everywhere by construction: shoulder
+  regions now stretch as a coherent membrane (1.8% degenerate, worst-case edge
+  stretch halved). Importer-only — re-import, no re-record.
+
+## 1.36.1-alpha — 2026-07-07
+
+- **Fix: layered clothing mis-sat on scaled avatars (tall/wide body sliders).**
+  Measured on a 1.15-height avatar: every body part's `Size` is 15% taller than
+  its authored mesh, but the WrapTarget cages were placed unscaled — so garments
+  were being fitted to a body 15% shorter than the one rendered. Body cages now
+  take the same per-axis scale factors as their part's render mesh (per part, so
+  the unscaled head stays unscaled), matching how the engine scales a part's
+  whole local space. Importer-only — re-import, no re-record.
+
+## 1.36.0-alpha — 2026-07-07
+
+- **Layered clothing: Roblox's wrap deformer reconstructed — validated offline
+  on a real recording before shipping.** The garment's inner (reference) cage is
+  aligned to the render mesh via the origin CFrames, every cage vertex gets the
+  displacement to the body's WrapTarget cage at the same canonical UV (99.9%
+  exact matches; seam leftovers filled from neighbours), and every render vertex
+  rides a smooth k-NN interpolation of that field. Thickness and looseness
+  survive automatically — no projection, no thickness hacks.
+- **Garments bend at joints.** Skin weights come from the same field (soft,
+  per-bone), so a sweater spanning shoulders/elbows deforms with them instead of
+  tearing between rigid islands.
+- **Layer stacking.** Garments fit in `WrapLayer.Order`; each layer's deformed
+  outer cage becomes the wrap target for the next, so a jacket sits on the
+  sweater, not inside it.
+- Requires a 1.35.0+ recording (inner cage captured); older recordings fall back
+  to rigid placement.
+
+## 1.35.0-alpha — 2026-07-07
+
+- **Layered clothing ground-up re-derivation: capture the INNER (reference) cage.**
+  A WrapLayer has three meshes, and the fit attempts so far used the wrong one.
+  `ReferenceMeshId` is the inner cage — the reference body the garment was
+  authored around, and the true deformation *source* (Roblox morphs reference
+  cage → the avatar's WrapTarget cage and the garment rides that smooth field,
+  preserving its thickness automatically). `CageMeshId` is the *outer* envelope,
+  only used as the wrap target for the next stacked layer — deforming the
+  garment with it is what squeezed clothing onto the skin. The recorder now
+  captures `referenceMeshId` + `referenceOrigin` (and body-side WrapTarget
+  origins) and queues the reference mesh for extraction.
+- Importer fit rewrite comes next, after the new capture is validated offline
+  against real geometry. **Re-record to capture the new fields.**
+- `.rig.json` gains optional `referenceMeshId` / `referenceOrigin` /
+  `wrapTargetCageOrigin` / `wrapTargetImportOrigin` (backward-compatible).
+
+## 1.34.1-alpha — 2026-07-07
+
+- **Fix: layered garments were clinging to the body as a flat film.** The exact
+  cage-morph carried the garment's tangential shape but dropped each vertex's
+  perpendicular offset from its cage — i.e. its thickness/volume — so the garment
+  collapsed onto the skin and z-fought it. The importer now preserves that signed
+  offset and reapplies it along the deformed cage normal, then shifts the garment
+  outward so its innermost surface rests on the skin (no clipping) while keeping
+  its full 3D volume. Importer-only — re-import, no re-record.
+
+## 1.34.0-alpha — 2026-07-07
+
+- **Layered clothing now uses Roblox's exact cage-morph — no more approximation.**
+  The garment cage and body cages share one UV space exactly; the missing piece
+  was aligning each garment's render mesh to its own (full-body) cage, which the
+  extracted meshes lose by being bbox-centred. The recorder now captures the
+  WrapLayer **`CageOrigin` / `ImportOrigin`** CFrames; `ImportOrigin⁻¹·CageOrigin`
+  restores the alignment. The importer then deforms every cage vertex onto the
+  body through the shared UV and carries the render mesh on the deformed cage —
+  the same correspondence Roblox uses, so a garment lands on the right body parts
+  and inflates to the real (e.g. blocky) body without projection or guessed
+  offsets.
+- **Needs a fresh recording** (the origin CFrames are new). Older recordings fall
+  back to rigid placement for garments.
+- `.rig.json` gains optional `cageOrigin` / `importOrigin` (backward-compatible).
+
+## 1.33.5-alpha — 2026-07-07
+
+- **Layered clothing now inflates to the actual body (fixes "garment sized for a
+  stickman").** A slim reference garment on a blocky R15 body stayed slim. The fit
+  now projects each garment vertex onto the body's cage surface — sliding it along
+  the surface normal to just outside the skin, outward-only, so undersized regions
+  inflate to the body while loose regions keep their volume. Tangential position is
+  preserved so the garment keeps its shape. Validated against the recorded cage
+  geometry offline. Importer-only — re-import, no re-record.
+
+## 1.33.4-alpha — 2026-07-07
+
+- **Layered clothing fit corrected via a body-deformation field** (validated
+  against the recorded cage geometry offline, not guessed). The cage UVs turned
+  out not to correspond between garment and body, and vertex-snapping distorted
+  the mesh. Now each body part's WrapTarget cage is placed at both its reference
+  (native) and actual (scaled) size; the difference is the exact way the player's
+  body deviates from the default body a garment was authored for. The reference
+  garment is placed at its rest position and every vertex is moved by the
+  displacement of its nearest body-cage vertex — stretching it onto the real body
+  while preserving the garment's own shape, then skinned to that body part's bone.
+  Importer-only — re-import, no re-record.
+
+## 1.33.3-alpha — 2026-07-07
+
+- **Layered clothing fit reworked from UV-matching to geometric projection.**
+  The previous fit assumed the garment cage and body cages shared a UV space;
+  they don't, which scrambled the garment. Now the reference garment is placed
+  at its rest position and each vertex is projected onto the nearest point of the
+  body's cage surface (kept just outside the skin) and skinned to that body
+  part's bone. Because the reference garment is authored for the default body,
+  snapping to the actual body cage stretches it onto the real proportions.
+  Importer-only — re-import, no re-record.
+
+## 1.33.2-alpha — 2026-07-07
+
+- **Fix: bones pointed toward the camera / didn't follow the body.** Some rigs
+  (Catalog Avatar Creator and other preview avatars) report `rigType=R15` but
+  expose no Motor6D joints, so the recording had `joints=0`. With no hierarchy,
+  every bone aimed along the part's local axis — which points forward for an
+  upright avatar. The importer now **synthesizes the standard R15/R6 skeleton
+  from the part names** when joints are missing, estimating each joint as the
+  midpoint between adjacent parts, so bones run parent→child along the limbs.
+  Real captured joints always take precedence; animation is unchanged.
+- Stray accessory bones with no parent now stub straight up instead of forward.
+- Importer-only — re-import, no re-record needed.
+
+## 1.33.1-alpha — 2026-07-07
+
+- **Fix: accessories were piled at the origin in the rest/bind pose.** Any part
+  not driven by a Motor6D (hats, hair, tools, layered-garment handles) was
+  treated as a skeleton root and pinned to the origin, so the static rest pose
+  looked collapsed even though the animation was correct. Accessories are now
+  placed at their recorded rest **relative to the body root**, so the bind pose
+  shows them on the body. Importer-only — no re-record needed, and the animation
+  is unchanged (rest-pose `D` cancels out of the pose math).
+
+## 1.33.0-alpha — 2026-07-07
+
+- **3D layered clothing (hoodies, jackets, layered pants, etc.) now fits the
+  actual in-game body.** Roblox morphs a garment's *reference* mesh onto your
+  avatar via the WrapLayer→WrapTarget **cage** system on the GPU — and that
+  fitted mesh isn't readable, so garments used to import at the default/reference
+  size (fit to the wrong body). The recorder now captures the cage meshes (the
+  garment's WrapLayer cage + each body part's WrapTarget cage), and the importer
+  **replicates the fit**: it rebuilds the body's cage surface in rest pose, binds
+  each garment vertex through the shared cage UVs, and lands it on the real body.
+- **Garments deform with the animation.** Each garment vertex is skinned to the
+  body part its cage region belongs to, so it moves with the body like the part
+  it covers (same rigid-skin model the body uses) — no more floating shell.
+- Falls back to the previous rigid placement if a garment's cage data isn't on
+  disk, so nothing regresses.
+- `.rig.json` gains optional `layered` / `cageMeshId` / `wrapTargetCage` /
+  `wrapOrder` / `puffiness` fields (backward-compatible).
+
+## 1.32.0-alpha — 2026-07-07
+
+- **SurfaceAppearance (PBR) support — modern accessories & layered clothing now
+  render correctly.** Many modern items (hoodies, jackets, eyelashes, eyebrows,
+  most UGC) have no classic texture at all — their entire look is a
+  SurfaceAppearance. The recorder now captures the full PBR map set (ColorMap,
+  NormalMap, MetalnessMap, RoughnessMap) plus the color map's **AlphaMode**, and
+  the importer builds a proper PBR material from them.
+- **Correct transparency for cut-out items.** `AlphaMode = Transparency` (lashes,
+  eyebrows, cut-out garment edges) is now real see-through, instead of being
+  painted as a solid colored card over the face/body. Overlay mode still blends
+  over the part color as before.
+- Stepping stone toward full 3D layered-clothing import (next: garment tagging +
+  proximity skinning so garments deform with the body).
+- `.rig.json` gains optional `normalMap` / `metalnessMap` / `roughnessMap` /
+  `colorMapAlpha` fields (backward-compatible; older recordings still import).
+
 ## 1.31.1-alpha — 2026-06-27
 
 - **Fix: classic clothing was bleeding onto R15 hands/feet.** Roblox doesn't
