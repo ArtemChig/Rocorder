@@ -467,6 +467,47 @@
 --                     the claim instead
 --       symbols: _capturePolicy, discoveryScanRadiusStuds, outOfRadius,
 --                originMode
+--   [2.5.0/FEATHOLE]  a requiredFeature the writer can emit but the header
+--                     does not declare is a FILE nobody can read; the list is
+--                     built by APPEND so a conditional entry cannot leave a
+--                     hole that `#` and JSONEncode silently truncate at
+--       symbols: requiredFeatures, formatMajor
+--   [2.5.0/JGAP]      the joint half of the scope-exit rule, set in
+--                     Tracker:_setScope beside partLost, because an
+--                     out-of-scope entity emits no frame at all and
+--                     _entityRecord never runs to observe the absence
+--       symbols: jLost, _setScope, captureJoints
+--   [2.5.0/JLAZY]     `#J` is declared at the width the NEXT FRAME will
+--                     reference rather than at save-time width, via
+--                     declareJointsUpTo and the per-row `jn`; the JOINTS-OFF
+--                     branch still emits the bind graph whole
+--       symbols: declareJointsUpTo, jn
+--   [2.5.1/EXTRACTOFF] EXTRACT_MODE gained an "Off" choice, gated at the
+--                     source: Defer only postponed the queue and the assets
+--                     folder still reached 818 MB on a real session
+--       symbols: EXTRACT_MODE, EXTRACT_OK
+--   [2.5.1/STARTPOS]  the Record tab's "From start" readout: distance from
+--                     where Start was pressed and which radius band that is,
+--                     measured from _captureOrigin() so it cannot disagree
+--                     with the rule
+--       symbols: startPos, _captureOrigin
+--   [2.5.2/ROSTER]    read-only introspection of the capture layer:
+--                     Tracker:rosterSnapshot (one row per tracked entity,
+--                     grouped by source, emitting-state taken from
+--                     entry.lastSeenClock which the three emit sites
+--                     stamp) and Tracker:healthCounters, which
+--                     Session:writeHealth now CALLS instead of building
+--                     its own copy of the discovery table
+--       symbols: rosterSnapshot, healthCounters,
+--                ROSTER_ORDER, lastSeenClock, lastDist
+--   [2.5.2/RECTAB]    the Record tab rebuilt around that snapshot: a
+--                     Capture-health panel (rate, pad fraction, discovery
+--                     scan cost in FRAMES, refusal and blindness
+--                     counters, and the panel's own repaint cost) and a
+--                     live source list grouped players / viewmodel / NPC
+--                     rigs / vehicles / skinned / assemblies / camera.
+--                     The per-player tap-to-include rows are unchanged
+--       symbols: RECTAB, _refreshHealth, _refreshSources, _panelMs
 --   [2.5.0/JOINTS]    ROCORDER/5. Per-joint `Motor6D.Transform` in a `^`
 --                     section of each entity token, behind CAPTURE_JOINTS.
 --                     The format string and requiredFeatures both change so a
@@ -474,6 +515,73 @@
 --                     are the /4 they always were
 --       symbols: CAPTURE_JOINTS, _recFormat, REC_FORMAT_J, jointInsts,
 --                jEmitted, jointCols, jointMoved, jointColumns
+--   [2.5.2/SCANCOST]  the discovery scan's reported milliseconds are split
+--                     into CPU and task.wait() waiting, per phase, and both
+--                     are published in every `#H`. `lastScanMs` was WALL time
+--                     across deliberate frame waits and was read as a freeze
+--       symbols: cpuMs, msYield, msGetDesc, msClassify, msAnchors,
+--                scanCpuMs, scanYieldMs, discoveryScanMsMeaning
+--   [2.5.2/DEBUGVIEW] the live in-world capture view. A pooled BillboardGui
+--                     per tracked subject showing kind / uid / distance /
+--                     slots / scope state, colour-coded by radius band, fed
+--                     ONLY by Tracker:debugRows so it reports the rule rather
+--                     than holding a second opinion of it. Default OFF. The
+--                     two radius clamps became one definition
+--                     (Tracker.radiusBounds / radiusBand) shared by the rule
+--                     and every readout
+--       symbols: DEBUG_VIEW, DEBUG_VIEW_MAX, DEBUG_VIEW_HZ, debugRows,
+--                radiusBounds, radiusBand, debugView, noWrite
+--   [2.5.3/DVALERT]   the debug view's cap may not hide the alarm.
+--                     `Tracker:debugRows` sorted nearest-first and cut
+--                     the tail, and the two ALERT states are the
+--                     farthest rows there are, so the cap dropped
+--                     exactly what the view exists to show. MEASURED at
+--                     2.5.2: 6 subjects past the leave radius and still
+--                     recording, cap 24, ZERO drawn. Alert rows are now
+--                     promoted into the window when the cap bites, the
+--                     state tree is ONE classifier shared with the
+--                     colours, and the banner names what it is hiding
+--       symbols: rowState, ROW_ALERT, STATE_TAG, census, hiddenAlert,
+--                hiddenBy, promoted
+--   [2.5.3/ONEROSTER] one row builder, not two. 2.5.2 landed
+--                     Tracker:rosterSnapshot (Record tab) and
+--                     Tracker:debugRows (in-world overlay) minutes
+--                     apart, each with its own copy of the source
+--                     classifier, the lastDist rule, the present-count
+--                     and a read-only anchor. rosterSnapshot is now the
+--                     only builder; debugRows is a re-sort, a cap and a
+--                     census over its rows. Tracker._rosterAnchor is
+--                     DELETED -- readers call _liveAnchor(e, true), the
+--                     rule itself. The overlay's exempt distance now
+--                     goes through _anchorPos, the same resolution
+--                     Subjects.scan measures candidates with
+--       symbols: rosterSnapshot, debugRows, _liveAnchor, _anchorPos,
+--                present, exempt, inScope, band
+--   [2.5.3/UNLISTED]  the source list may not hide a row. UI:_refreshSources
+--                     and the status-row breakdown both iterated the LITERAL
+--                     RECTAB.GROUPS, so a row whose source was not one of its
+--                     seven keys was built, counted in total and in emitting,
+--                     and DRAWN BY NOTHING -- and the classifier's own
+--                     fallback (subjectKind or "subject") produces exactly
+--                     such a key. RECTAB.groupList derives the list from the
+--                     rows instead, and an unlisted source gets its own
+--                     header marked UNLISTED SOURCE in danger colour, so the
+--                     fault announces itself rather than eating a row.
+--                     MEASURED in verify_oneroster.py arm M3: 2 entities
+--                     tracked, the literal-iterating reader draws 1
+--       symbols: groupList, GROUPS, unlisted, seenHead
+--   [2.5.3/CAMTICK]   the camera's "emitting" was INFERRED and is now
+--                     MEASURED. Every other row derives it from
+--                     entry.lastSeenClock, which the emit path stamps; the
+--                     camera had no counter, so the panel printed "emitting"
+--                     whenever a session existed -- the SETTING, not the
+--                     WRITE. captureCameraStr returns nil when
+--                     workspace.CurrentCamera is nil and that frame gets no
+--                     chunk. The tick loop now stamps camLastClock/camTicks
+--                     on the one line that appends the column, and the panel
+--                     reads it through the same freshness window every row
+--                     uses
+--       symbols: camLastClock, camTicks, cameraEmitting, cameraTicks
 --   [2.5.0/JIDENT]    the joint INDEX is an identity and is append-only.
 --                     Tracker:_mergeJoints keeps every index a previous
 --                     collection established, refines in place and appends;
@@ -746,7 +854,7 @@
 -- `verify_capture_layer.py` ARM 6 is the second site and asserts the key is
 -- ABSENT, so re-adding a self-certifying literal turns it red.
 -- NOT PROVEN: nothing in 2.4.x has run in a live client.
-local ROCORDER_VERSION = "2.5.0-alpha"
+local ROCORDER_VERSION = "2.5.2-alpha"
 local REC_FORMAT       = "ROCORDER/4"
 -- [2.5.0/JOINTS] The format string describes the FILE, not the writer. A file
 -- whose frame lines carry a joint section IS a different format and says so;
@@ -1071,7 +1179,7 @@ local SETTING_DEFS = {
         .. "<b>Live</b> — no throttle. Faster but may stutter in competitive games.\n"
         .. "<b>Defer</b> — hold queue until Stop. Zero in-game stutter.",
       group="Capture",
-      choices={ "Quiet", "Live", "Defer" } },
+      choices={ "Off", "Quiet", "Live", "Defer" } },
     { key="POS_PRECISION",   type="number", default=3,    label="Position Decimals",
       desc="Decimal places for positions (studs).",                group="Capture",
       min=0,   max=6,   int=true, advanced=true },
@@ -1190,6 +1298,48 @@ local SETTING_DEFS = {
         .. "MAKES THE FILE ROCORDER/5 — a /4 reader will refuse it. "
         .. "Costs +32% to +48% of the stream on an all-rig recording.",
       group="Sources" },
+
+    -- ------------------------------------------------------------------
+    -- [2.5.2/DEBUGVIEW]  THE LIVE IN-WORLD CAPTURE VIEW.
+    --
+    -- DEFAULT OFF, and the default is the honest one for a reason stronger
+    -- than tidiness: this is a debug view for a PERFORMANCE investigation,
+    -- and a debug view that costs frame rate poisons the thing it is
+    -- measuring. The user is chasing a quarter-second discovery stall at
+    -- 30 Hz; an overlay that quietly added a millisecond a frame would move
+    -- the number being investigated.
+    --
+    -- The three knobs are the three ways it can cost anything:
+    --   DEBUG_VIEW      off = two table reads and a branch per Heartbeat.
+    --   DEBUG_VIEW_MAX  how many labels may exist AT ALL. Pooled, so this is
+    --                   also the total instance budget; nothing is ever
+    --                   rebuilt, only re-pointed and re-labelled.
+    --   DEBUG_VIEW_HZ   the label refresh rate, DECOUPLED from TICK_RATE.
+    --                   A human cannot read a number that changes 30 times a
+    --                   second, so refreshing at capture rate would buy
+    --                   nothing and cost 6x.
+    -- ------------------------------------------------------------------
+    { key="DEBUG_VIEW",     type="bool",   default=false,
+      label="Live 3D capture view",
+      desc="Draw a label over every tracked subject showing what it is, its "
+        .. "uid, its distance from the capture origin, its slot count and its "
+        .. "scope state, COLOUR-CODED by which radius band it is in. Reads "
+        .. "the Tracker's own state -- it never re-measures distance or "
+        .. "re-evaluates the radius rule, so it cannot disagree with the "
+        .. "recording. Costs nothing while off.",
+      group="Debug" },
+    { key="DEBUG_VIEW_MAX", type="number", default=24,
+      label="Max labels drawn",
+      desc="Cap on how many labels may be drawn. The NEAREST win, same order "
+        .. "the subject cap itself cuts on, and the on-screen banner always "
+        .. "states drawn-vs-tracked so a cap is never a silent truncation.",
+      group="Debug", min=1, max=128, int=true },
+    { key="DEBUG_VIEW_HZ",  type="number", default=5,
+      label="Label refresh (Hz)",
+      desc="How often the labels are re-evaluated, independent of Tick Rate. "
+        .. "Text is written only when a value CHANGES, so an idle subject "
+        .. "costs comparisons and no property writes at all.",
+      group="Debug", min=1, max=60, int=true },
 }
 
 -- Groups that do NOT belong on the Settings tab (managed elsewhere).
@@ -3527,6 +3677,16 @@ local function _startExtractorWorker()
                 -- and try next iteration. Same correctness as Live, much
                 -- less perceived stutter during competitive play.
                 local mode = (rec and rec.cfg and rec.cfg.EXTRACT_MODE) or "Quiet"
+                -- [2.5.1/EXTRACTOFF] "Off" means OFF, at the source. MEASURED
+                -- 2026-08-18: with DOWNLOAD_ASSETS=false and EXTRACT_MODE=Defer
+                -- the assets folder still reached 818 MB, because Defer only
+                -- postpones while CAPTURING and drains at Stop, and
+                -- DOWNLOAD_ASSETS gates the network fetch, not engine-side
+                -- extraction. Gated here so nothing is queued either.
+                if mode == "Off" then
+                    task.wait(1)
+                    return
+                end
                 local capturing = rec and (rec.session
                     or (rec.cfg and rec.cfg.IR_ENABLED and rec.replay))
                 if mode == "Defer" and capturing then
@@ -4710,6 +4870,51 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
     local wantAssemblies = kinds == "Rigs+Vehicles+Assemblies"
     local maxParts = math.max(8, cfg.MAX_SUBJECT_PARTS or 128)
 
+    -- ------------------------------------------------------------------
+    -- [2.5.2/SCANCOST]  SEPARATE THE SCAN'S CPU FROM ITS WAITING.
+    --
+    -- THE DEFECT THIS CLOSES IS A MEASUREMENT DEFECT, NOT A PERFORMANCE ONE.
+    -- `Tracker:discoverTick` reports `scanMs = (os.clock() - t0) * 1000` around
+    -- a call to THIS function that yields `task.wait()` every DISCOVER_CHUNK
+    -- instances. `task.wait()` resumes on the next Heartbeat, so every yield
+    -- adds ONE WHOLE RENDERED FRAME to that number. `lastScanMs` is therefore
+    -- WALL CLOCK ACROSS DELIBERATE FRAME WAITS and it has always been read as
+    -- if it were CPU -- as "a quarter-second freeze every three seconds".
+    --
+    -- MEASURED, from the user's own six live Brookhaven #H series and NOT from
+    -- this file: `lastScanMs / (one heartbeat period)` is CONSTANT within a
+    -- session to about +/-5% while the heartbeat period itself moves 15%, and
+    -- the constant is the yield count. 21-35-13: period 71.9..82.7 ms,
+    -- lastScanMs 2312..2855 ms, ratio 31.0..34.6 over 27 health ticks. A scan
+    -- with a large fixed CPU cost cannot produce a constant ratio; one whose
+    -- cost is `yields x frame period` produces exactly that. Corroboration
+    -- from a second, independent instrument in the same files: the recorder's
+    -- own heartbeat-stall detector (`gap > 0.15 s`) counted ZERO stalls across
+    -- 20-36-30 (34 scans, 0 padded ticks, 104 s), 21-13-45 (23 scans at
+    -- lastScanMs ~1650) and 21-35-13 (45 scans at ~2600) -- and it is proven
+    -- live, because it fired once each in 20-21-47 and 21-09-45.
+    --
+    -- So the fields below exist to make the two numbers impossible to confuse.
+    -- `cpuMs` is the only one that can stall a frame. `msYield` is the part
+    -- that is the scan being POLITE. They are reported side by side, always,
+    -- because a cost breakdown that omits a term gets read as a total.
+    -- Reasoning and the design position: evidence/replay/DISCOVERY_COST.md.
+    -- ------------------------------------------------------------------
+    local _clk = os.clock
+    local _scanT0 = _clk()
+    local _yieldMs = 0
+    local _yieldN = 0
+    local _rawYield = yieldFn
+    -- Wrapped rather than replaced: the CALLER still decides how to yield
+    -- (`discoverTick` passes task.wait, the offline harness passes nil), this
+    -- only times whatever it was given.
+    local _yield = _rawYield and function()
+        local _t = _clk()
+        _rawYield()
+        _yieldMs += (_clk() - _t) * 1000
+        _yieldN += 1
+    end or nil
+
     -- [2.4.0/SCANRADIUS]  THE DISTANCE GATE, and why it is the LEAVE radius.
     --
     -- The scan is a PRE-FILTER, not the scope decision. `Tracker:_radiusVerdict`
@@ -4732,7 +4937,9 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
     local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
     local scanRadius = R * H
 
+    local _tPS = _clk()
     local playerParts, playerChars = _playerPartSet()
+    local _msPlayerSet = (_clk() - _tPS) * 1000
     local stats = {
         instances = 0, baseParts = 0,
         humanoids = 0, bones = 0, vehicleSeats = 0, motor6ds = 0,
@@ -4749,14 +4956,34 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
         anchorsFound = 0, outOfRadius = 0, rigsOutOfRadius = 0,
         anchorPosUnknown = 0,
         nearestRejectedStuds = nil, farthestKeptStuds = nil,
+        -- [2.5.2/SCANCOST] the cost breakdown. Initialised HERE, in the table
+        -- literal, so a scan that dies early still reports the phases it did
+        -- reach instead of reporting nothing and being read as free. Same
+        -- reasoning as the radius fields six lines up.
+        msPlayerSet = _msPlayerSet, msGetDesc = 0, msClassify = 0,
+        msAssembly = 0, msAnchors = 0, msSort = 0,
+        msYield = 0, cpuMs = 0, wallMs = 0, yields = 0,
     }
     for _ in pairs(playerChars) do stats.playerCharacters += 1 end
 
     local descendants
     do
+        -- [2.5.2/SCANCOST] THE ONE CALL IN THIS FUNCTION THAT CANNOT BE
+        -- CHUNKED. Everything below it is a loop and a loop can yield; this
+        -- materialises a table with one entry per Instance in the workspace,
+        -- inside a single resumption, and no chunk size can break it up. It is
+        -- the whole of the scan's irreducible per-frame cost and the only
+        -- reason to replace the periodic walk with DescendantAdded /
+        -- DescendantRemoving. Timed on its own so the claim is a number.
+        local _tGD = _clk()
         local ok, d = pcall(function() return workspace:GetDescendants() end)
+        stats.msGetDesc = (_clk() - _tGD) * 1000
         if not ok or type(d) ~= "table" then
             stats.scanFailed = true
+            stats.wallMs = (_clk() - _scanT0) * 1000
+            stats.cpuMs  = stats.wallMs - _yieldMs
+            stats.msYield = _yieldMs
+            stats.yields = _yieldN
             return {}, stats
         end
         descendants = d
@@ -4765,6 +4992,7 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
     local anchors, seedOf = {}, {}   -- candidate model/part -> kind
     local unanchored = {}
     local n = 0
+    local _tCls, _yCls = _clk(), _yieldMs
     for _, d in ipairs(descendants) do
         n += 1
         stats.instances += 1
@@ -4809,12 +5037,15 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
                 anchors[target] = "vehicle"; seedOf[target] = target
             end
         end
-        if n % DISCOVER_CHUNK == 0 and yieldFn then yieldFn() end
+        if n % DISCOVER_CHUNK == 0 and _yield then _yield() end
     end
+    -- CPU only: the waiting this loop did is subtracted back out.
+    stats.msClassify = (_clk() - _tCls) * 1000 - (_yieldMs - _yCls)
 
     -- Loose moving assemblies: only when asked for, and only when the thing
     -- actually MOVED since the previous pass. Scenery welded into an assembly
     -- is the overwhelming majority and recording it is pure cost.
+    local _tAsm, _yAsm = _clk(), _yieldMs
     if wantAssemblies then
         local roots = {}
         for _, p in ipairs(unanchored) do
@@ -4835,7 +5066,19 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
         end
     end
 
+    stats.msAssembly = (_clk() - _tAsm) * 1000 - (_yieldMs - _yAsm)
+
     -- Turn each anchor into a concrete candidate with a real part list.
+    --
+    -- [2.5.2/SCANCOST] THIS LOOP DOES NOT YIELD, AT ALL, AND IT IS THE ONE
+    -- PLACE IN THE SCAN THAT CALLS GetDescendants / GetConnectedParts PER
+    -- CANDIDATE. It is bounded by ANCHOR COUNT, not by world size (Brookhaven,
+    -- MEASURED from #H: 25..37 anchors), and the radius gate above rejects
+    -- most of them before the part walk -- so it is small today. It is timed
+    -- rather than assumed, because "small today" is how the last three
+    -- performance claims in this file started. No yield is ADDED here by this
+    -- patch: this pass measures the shipped code, it does not change it.
+    local _tAnc, _yAnc = _clk(), _yieldMs
     local out = {}
     for a, kind in pairs(anchors) do
         local seed = seedOf[a] or a
@@ -4954,12 +5197,15 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
     -- Ties break on `path`, not on iteration order, so two passes over an
     -- unchanged world return the identical list. A candidate with no readable
     -- position (dist == nil) sorts LAST: unknown must never outrank measured.
+    stats.msAnchors = (_clk() - _tAnc) * 1000 - (_yieldMs - _yAnc)
+    local _tSort = _clk()
     table.sort(out, function(x, y)
         local dx = x.dist or math.huge
         local dy = y.dist or math.huge
         if dx ~= dy then return dx < dy end
         return tostring(x.path) < tostring(y.path)
     end)
+    stats.msSort = (_clk() - _tSort) * 1000
     stats.candidates = #out
 
     -- RECONCILIATION, not a guess. Every non-player Humanoid the world reports
@@ -4982,6 +5228,18 @@ function Subjects.scan(cfg, prevPos, yieldFn, ctx)
     -- Loud when the buckets do not add up: an instrument that cannot detect
     -- its own blindness is worse than no instrument.
     stats.rigsReconcile = (stats.rigsAccountedFor == stats.humanoidsNonPlayer)
+
+    -- [2.5.2/SCANCOST]  THE TWO NUMBERS, SIDE BY SIDE.
+    -- `wallMs` is what `discoverTick` has always reported as `lastScanMs`.
+    -- `cpuMs` is the part of it that could ever have stalled a frame. The
+    -- phases sum to cpuMs up to the loop overhead between them, and the
+    -- residual is left VISIBLE (nothing here is normalised to make the terms
+    -- add up) so a term that goes missing shows as a gap instead of being
+    -- absorbed into its neighbours.
+    stats.msYield = _yieldMs
+    stats.yields  = _yieldN
+    stats.wallMs  = (_clk() - _scanT0) * 1000
+    stats.cpuMs   = stats.wallMs - _yieldMs
     return out, stats
 end
 
@@ -5361,6 +5619,83 @@ end
 ----------------------------------------------------------------
 local Tracker = {}; Tracker.__index = Tracker
 
+-- [2.3.0/RADIUS] + [2.5.2/DEBUGVIEW]  THE TWO THRESHOLDS, ONE DEFINITION.
+--
+-- A subject ENTERS scope at R and only LEAVES at R * H. Through 2.5.1 those
+-- two clamps were written out TWICE: once inside `Tracker:_radiusVerdict`,
+-- which DECIDES, and once inside the Record tab's "From start" readout, which
+-- REPORTS -- and a third copy was about to be written for the in-world
+-- overlay. Two copies of a threshold is precisely how a readout comes to
+-- disagree with the rule it reports on, which is this project's single most
+-- repeated defect and the reason `_captureOrigin` was extracted in 2.4.0.
+-- Both existing sites call this now, so a change to the clamps lands on the
+-- decision and on every readout at once.
+--
+-- Static functions on `Tracker` rather than two file-scope locals, and NOT
+-- for tidiness: MEASURED with the real Luau compiler, this file was at 199 of
+-- the 200 locals Luau allows per function and the whole file is one function.
+-- Six new file-scope names made it stop compiling. The Tracker is also the
+-- honest home -- `Tracker:_radiusVerdict` is the rule these express.
+--
+-- `radiusBand` returns which of the three bands a distance falls in:
+--   "in"    d <= R        inside the enter radius
+--   "band"  R < d <= L    THE DEAD BAND hysteresis exists to create. A
+--                         subject already in scope keeps recording here; one
+--                         that is out stays out until it gets back under R.
+--                         This band is the thing a user cannot perceive, and
+--                         it is what two failing section-8 criteria are about.
+--   "out"   d > L         past the leave radius
+function Tracker.radiusBounds(cfg)
+    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
+    local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
+    return R, R * H
+end
+
+function Tracker.radiusBand(d, cfg)
+    local R, L = Tracker.radiusBounds(cfg)
+    if d <= R then return "in", R, L end
+    if d <= L then return "band", R, L end
+    return "out", R, L
+end
+
+-- [2.5.3/DVALERT]  ONE CLASSIFIER FOR A DEBUG ROW'S STATE.
+--
+-- Through 2.5.2 this decision tree existed in exactly one place -- inside
+-- `rec.debugView:_colour`, where it chose a Color3 -- so nothing else could
+-- reason about a row's state without writing a SECOND copy of it. That is
+-- the defect this file has paid for repeatedly (two open-coded radius clamps
+-- became `Tracker.radiusBounds` for the same reason one version earlier), and
+-- `debugRows` needed the state in order to stop the cap hiding the alarm.
+-- So the tree moved here, `_colour` became a lookup, and there is one
+-- definition instead of two.
+--
+-- The names ARE the keys of `rec.debugView.COL`; a state with no colour is a
+-- state that cannot be drawn, and the lookup falls back rather than erroring.
+--
+-- ROW_ALERT names the two states that mean SOMETHING IS WRONG, as opposed to
+-- merely far away:
+--   over     past the LEAVE radius and STILL RECORDING. Criterion 2's
+--            failure, live. The first real Brookhaven recording measured uid
+--            -1014 at 360.726 studs against a 360 leave radius.
+--   pending  inside the ENTER radius and NOT RECORDING. Should last one
+--            frame; if it is readable, admission is not happening per frame.
+-- Both are, by construction, at the FAR end of a nearest-first sort, which is
+-- why the cap could hide every one of them. See `Tracker:debugRows`.
+Tracker.ROW_ALERT = { over = true, pending = true }
+
+function Tracker.rowState(r)
+    if r.exempt then return "exempt" end
+    if r.band == nil then return "unknown" end
+    if r.inScope then
+        if r.band == "in"   then return "inside" end
+        if r.band == "band" then return "band"   end
+        return "over"
+    end
+    if r.band == "in"   then return "pending" end
+    if r.band == "band" then return "waiting" end
+    return "outNot"
+end
+
 function Tracker.new()
     return setmetatable({
         tracked  = {},
@@ -5373,6 +5708,11 @@ function Tracker.new()
         -- scoped, not Tracker scoped -- see Tracker:resetRecordingCounters.
         jointCols  = 0,
         jointMoved = 0,
+        -- [2.5.3/CAMTICK] Initialised, for the reason two lines up: a nil that
+        -- reads as zero is indistinguishable from a zero that was measured.
+        -- `camLastClock` stays nil on purpose -- "never emitted" is a fact and
+        -- os.clock() has no value that means it.
+        camTicks   = 0,
         -- ------------------------------------------------------------------
         -- [2.2.0/REVID]  REVISION LEDGER (the D-A / D-B / D2 fix)
         --
@@ -5476,6 +5816,12 @@ end
 function Tracker:resetRecordingCounters()
     self.jointCols  = 0
     self.jointMoved = 0
+    -- [2.5.3/CAMTICK] Recording-scoped like the two above: `camTicks` answers
+    -- "did the camera reach THIS file", so it must not carry a previous
+    -- recording's count into a new one. `camLastClock` is deliberately NOT
+    -- cleared -- it is a freshness stamp, not a count, and the freshness
+    -- window (3 tick intervals) retires it on its own within ~0.1 s.
+    self.camTicks   = 0
 end
 
 -- [2.2.0/REVID] The revision id a FRESH entry for `uid` must open on. 0 the
@@ -5560,17 +5906,24 @@ end
 -- the subject would sit at its last pose for the rest of the recording. Nil
 -- means the subject has no live part at all, which is a different fact and is
 -- handled by the caller.
-function Tracker:_liveAnchor(entry)
+-- [2.5.2/DEBUGVIEW] `noWrite` returns the SAME anchor by the SAME selection
+-- order without re-pointing `entry.scopeAnchor`. It exists so the in-world
+-- debug view can find something to hang a label on without mutating state the
+-- radius rule reads: a readout that changes what it is reading is not a
+-- readout. A second copy of the selection order would have been the other
+-- half of the same mistake, so it is one function with a flag instead. Every
+-- pre-2.5.2 call site passes no second argument and is unchanged in behaviour.
+function Tracker:_liveAnchor(entry, noWrite)
     local a = entry.scopeAnchor
     if a and a.Parent then return a end
     for _, r in ipairs(entry.refs or {}) do
         if r.inst and r.inst.Parent then
-            entry.scopeAnchor = r.inst
+            if not noWrite then entry.scopeAnchor = r.inst end
             return r.inst
         end
     end
     if entry.seed and entry.seed.Parent and entry.seed:IsA("BasePart") then
-        entry.scopeAnchor = entry.seed
+        if not noWrite then entry.scopeAnchor = entry.seed end
         return entry.seed
     end
     return nil
@@ -5641,11 +5994,13 @@ function Tracker:_radiusVerdict(entry, origin, cfg, debugLog)
     local okp, pos = pcall(function() return anchor.Position end)
     if not okp or pos == nil then return entry.inScope ~= false end
 
-    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
-    local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
+    -- [2.5.2/DEBUGVIEW] These two clamps used to be open-coded here and
+    -- copied in the Record-tab readout. `Tracker.radiusBounds` is now the
+    -- only place they exist. Identical arithmetic: L is exactly the old R * H.
+    local R, L = Tracker.radiusBounds(cfg)
     local d = (pos - origin).Magnitude
     local was = entry.inScope ~= false
-    local now = was and (d <= R * H) or (d <= R)
+    local now = was and (d <= L) or (d <= R)
     if now ~= was then
         self:_setScope(entry, now, d, "radius", debugLog)
     end
@@ -5710,6 +6065,131 @@ function Tracker:_setScope(entry, enter, dist, why, debugLog)
             enter and "ENTERED" or "LEFT", t, why,
             dist and fmt(", d=%.1f studs", dist) or ""))
     end
+end
+
+-- [2.5.2/DEBUGVIEW]  THE TRACKER PUBLISHES ITS OWN READOUT.
+--
+-- The in-world overlay draws these rows and does no arithmetic of its own.
+-- That is the whole reason this function lives HERE instead of the UI walking
+-- `self.tracked` itself. The recurring defect in this project is code that is
+-- right wrapped in bookkeeping that reports on it INDEPENDENTLY and then
+-- disagrees: three rocorder headers claimed code that did not exist, a .blend
+-- filename claimed it avoided the defect it shipped, a gate read a 400-char
+-- prefix of a 5,238-char header and declared a valid recording UNKNOWN. A
+-- view that re-derived distance or re-evaluated the radius rule would be that
+-- defect in a new place, and worse here than anywhere, because the entire
+-- reason the user asked for this view is to SEE the radius rule.
+--
+-- FIELD BY FIELD, where each number comes from:
+--   uid / rev / name / kind   the entry, as it was declared into the file.
+--   dist   SUBJECTS: `entry.lastDist` -- the number `_radiusVerdict` used on
+--          the last frame it ran, never re-measured. If the overlay and the
+--          file ever disagree about a subject's distance, that is a stale
+--          field, which is visible, rather than a second opinion, which is
+--          not.
+--          PLAYERS AND THE VIEWMODEL: no radius rule governs them at all
+--          (`_radiusVerdict` returns true before it measures anything), so
+--          there is no rule value to read. The row measures one, from the
+--          same `_captureOrigin()`, and flags the row `exempt` so the UI can
+--          never show them a band verdict that does not apply.
+--   band   `Tracker.radiusBand`, which `_radiusVerdict` itself is built on.
+--   inScope   `entry.inScope` verbatim: the recorder's own answer to "is this
+--          entity emitting columns right now".
+--   slots  `#entry.refs`, and the count of slots for which
+--          `entry.partLost[i] ~= true` -- `_entityRecord`'s own predicate for
+--          a slot that is not lost, not a second definition of presence.
+--
+-- IT WRITES NOTHING. Not a field on an entry, not a counter, not an annot.
+-- `_liveAnchor` is called with noWrite so it cannot even re-point
+-- `scopeAnchor`. Switching a debug view on must not change the recording.
+-- [2.5.3/ONEROSTER]  THE ROWS ARE NOT BUILT HERE ANY MORE.
+--
+-- Through 2.5.2 this function built them, with its own copy of the source
+-- classifier, its own copy of "a subject's distance is `lastDist` and nobody
+-- else's is", its own present-count and its own read-only anchor -- all four
+-- also written, independently, into `Tracker:rosterSnapshot` the same evening.
+-- Two builders that agreed on the day they were written and had no mechanism
+-- to keep agreeing. There is one builder now, and this function is what the
+-- overlay needs ON TOP of it: a different ORDER, a cap, and a census.
+function Tracker:debugRows(cfg, limit)
+    local rows = self:rosterSnapshot(cfg).rows
+    -- Every row's state comes from ONE classifier, `Tracker.rowState`, which
+    -- is the same function the overlay's `_colour` calls to pick a colour.
+    for i = 1, #rows do rows[i].state = Tracker.rowState(rows[i]) end
+
+    -- NEAREST FIRST, unknown distance last. Truncation happens AFTER the sort
+    -- and the caller is handed the untruncated total, because a view that
+    -- silently drew an arbitrary subset would be lying at exactly the moment
+    -- the user most needs it not to be.
+    --
+    -- [2.5.3/DVALERT]  CORRECTED, AND THE CORRECTION WAS MEASURED FIRST.
+    -- Through 2.5.2 this comment read "the same order `Subjects.rank` cuts
+    -- the subject cap on, so the labels that survive this cap are the ones
+    -- that cap would have kept". That justification is FALSE in the only
+    -- direction that matters: `Subjects.rank` pass 1 admits every candidate
+    -- that ALREADY HAS AN ENTRY regardless of distance and regardless of
+    -- MAX_SUBJECTS -- there is deliberately no `n < maxSubjects` test in
+    -- pass 1 -- so it NEVER evicts a tracked subject for being far. And
+    -- `self.tracked` is precisely that already-admitted population. Cutting
+    -- it nearest-first mirrored nothing.
+    --
+    -- What it did instead: the ALERT states (`Tracker.ROW_ALERT`) are by
+    -- construction the FARTHEST rows there are, so the tail the cap cut was
+    -- the alarm. verify_debugview_behaviour.py arm A3 MEASURED it on the
+    -- 2.5.2 code, reading the labels back off the BillboardGuis: 30 tracked,
+    -- 6 past the leave radius and STILL RECORDING, cap 24 -> ZERO of the six
+    -- drawn, under a banner that said "drawn 24 / tracked 30 (CAPPED at 24)"
+    -- and named no state. A debug view that hides the defect it was built to
+    -- expose is this project's named failure mode wearing a new hat.
+    local function byDist(a, b)
+        local da = a.dist or math.huge
+        local db = b.dist or math.huge
+        if da == db then return a.uid > b.uid end
+        return da < db
+    end
+    table.sort(rows, byDist)
+    local total = #rows
+
+    -- The census is taken over the WHOLE set BEFORE truncation, so the banner
+    -- can state WHAT the cap is hiding and not merely HOW MUCH.
+    local census = { total = total, drawnCap = limit, hidden = 0,
+                     hiddenAlert = 0, promoted = 0, by = {}, hiddenBy = {} }
+    for i = 1, total do
+        local s = rows[i].state
+        census.by[s] = (census.by[s] or 0) + 1
+    end
+
+    if limit and limit > 0 and total > limit then
+        -- PROMOTION, NOT RE-ORDERING. The nearest-first order above is left
+        -- exactly as it was for the ordinary case; only when the cap actually
+        -- bites does an alert row from outside the window trade places with
+        -- the farthest NON-alert row inside it. Nearest alert wins, alerts
+        -- already inside cost nothing, and if the window fills with alerts
+        -- the loop stops and the remainder is counted as hidden rather than
+        -- quietly dropped. The window is re-sorted afterwards so what is
+        -- drawn is still monotonic in distance.
+        local j = limit
+        for i = limit + 1, total do
+            if Tracker.ROW_ALERT[rows[i].state] then
+                while j >= 1 and Tracker.ROW_ALERT[rows[j].state] do j = j - 1 end
+                if j < 1 then break end
+                rows[i], rows[j] = rows[j], rows[i]
+                census.promoted = census.promoted + 1
+                j = j - 1
+            end
+        end
+        for i = limit + 1, total do
+            local s = rows[i].state
+            census.hidden = census.hidden + 1
+            census.hiddenBy[s] = (census.hiddenBy[s] or 0) + 1
+            if Tracker.ROW_ALERT[s] then
+                census.hiddenAlert = census.hiddenAlert + 1
+            end
+        end
+        for i = total, limit + 1, -1 do rows[i] = nil end
+        table.sort(rows, byDist)
+    end
+    return rows, total, census
 end
 
 -- Seat occupancy, for vehicles. Cheap (one property read per seat) and run on
@@ -7579,6 +8059,278 @@ function Tracker:snapshot(cfg, encode, debugLog)
     return entries
 end
 
+-- ----------------------------------------------------------------------------
+-- [2.5.2/ROSTER]  READ-ONLY INTROSPECTION OF THE CAPTURE LAYER.
+--
+-- WHY THIS LIVES ON THE TRACKER AND NOT IN THE UI. The Record tab reported
+-- "Players tracked" from the era when players were the only source. Since
+-- 2.2.0 there are players, discovered rigs, vehicles, skinned meshes, moving
+-- assemblies, a viewmodel and a camera, and the panel said nothing about any
+-- of them. Rebuilding that panel out of `cfg` would produce a panel that
+-- reports what was ASKED FOR. What is needed is what is being WRITTEN, and the
+-- two disagree exactly when something is wrong -- which is the only time
+-- anybody looks at a debug panel.
+--
+-- So every field below is read from state the EMIT PATH itself writes:
+--
+--   `emitting` <- `entry.lastSeenClock`. `Tracker:snapshot` stamps it at its
+--                 three emit sites and nowhere else (players, viewmodel,
+--                 subjects), immediately after `_entityRecord` returned a row.
+--                 A source whose toggle is ON but whose rows are not reaching
+--                 the frame therefore reads NOT emitting, which is the whole
+--                 point. `culledTicks` is its counterpart and is reported
+--                 BESIDE it, never instead of it.
+--   `dist`     <- `entry.lastDist` for a subject: the exact magnitude
+--                 `_radiusVerdict` compared against R and R*H on its last
+--                 pass. NOT recomputed -- a second measurement is free to
+--                 disagree with the rule, and a panel that can disagree with
+--                 the rule is worse than no panel. Players and the viewmodel
+--                 have no `lastDist` because they are never radius-culled, so
+--                 for them (and only them) a live distance is measured here
+--                 and flagged `distLive` so the reader knows which it is.
+--   `scope`    <- `entry.inScope`. Players and the viewmodel report "always",
+--                 not a state they do not have: `_radiusVerdict` returns true
+--                 for `not entry.isSubject` before it reads anything.
+--   `slots`    <- `#entry.refs`, the slot-table width the stream declares.
+--
+-- COST. One pass over `self.tracked`, table reads only, plus at most one
+-- `.Position` read per PLAYER row. It deliberately does not walk `entry.refs`
+-- to count live parts: ~800 `.Parent` reads at the panel's refresh rate is the
+-- same shape of cost that made discovery a quarter-second stall, and the panel
+-- whose job is to display that stall must not add one.
+-- Fields of `Tracker`, not chunk-level locals: this file already declares
+-- 205 locals at chunk scope and Luau's per-function local budget is finite.
+-- Nothing here needs module scope, so nothing here takes any.
+Tracker.ROSTER_ORDER = {
+    player = 1, viewmodel = 2, rig = 3, vehicle = 4, skinned = 5, assembly = 6,
+}
+
+-- [2.5.3/ONEROSTER]  THE READ-ONLY ANCHOR IS NOT A SECOND FUNCTION.
+--
+-- 2.5.2 had TWO: `Tracker:_liveAnchor(entry, noWrite)` -- the rule, with a flag
+-- -- and a `Tracker._rosterAnchor` twin written independently minutes later.
+-- Both returned the same Instance by the same selection order, and a verifier
+-- arm proved they did, which is the strongest possible statement that one of
+-- them was surplus. The twin is gone; every reader passes `noWrite`.
+--
+-- It took one hardening with it, on purpose. The twin wrapped
+-- `entry.seed:IsA("BasePart")` in a pcall the rule does not have, so the
+-- READOUT survived a seed the RECORDER crashes on -- a panel that keeps
+-- drawing through the failure it exists to report. If that pcall is wanted it
+-- belongs on `_liveAnchor`, where the recorder gets it too.
+
+-- The discovery counters, in ONE place, so the screen and the file cannot
+-- disagree about them. Every expression here was lifted verbatim out of
+-- `Session:writeHealth`, which now calls this instead of building its own
+-- table -- the `#H` record's `discovery` object is by construction the same
+-- object the Record tab draws. That matters more than it sounds: `lastScanMs`
+-- was 252 ms every 3 s for months, it was in every `#H`, and nothing on screen
+-- ever showed it.
+--
+-- Panel-only liveness (`scanBusy`, `scanFailed`) is deliberately NOT added
+-- here. It would change what `#H` contains, and the point of this refactor is
+-- that `#H` does not change. `Tracker:rosterSnapshot` carries it instead.
+function Tracker:healthCounters()
+    -- [2.5.2/SCANCOST] one rounding rule for the cost fields. `v and ... or nil`
+    -- is safe for 0 here because 0 is TRUE in Lua, so a phase that measured
+    -- exactly zero is reported as 0 and not dropped as absent -- the two mean
+    -- very different things and this file has been bitten by the difference.
+    local function _ms2(v)
+        return v and (math.floor(v * 100 + 0.5) / 100) or nil
+    end
+    return {
+        scans       = self.scanCount,
+        lastScanMs  = self.scanMs and (math.floor(self.scanMs * 100 + 0.5) / 100) or nil,
+        subjects    = self.subjectsSeen,
+        cappedTicks = self.subjectsCapped,
+        originBlind = self.originUnreadableTicks,
+        rigsUnresolved = self.scanStats and self.scanStats.rigsUnresolved or nil,
+        oversize    = self.scanStats and self.scanStats.oversize or nil,
+        originMode  = self.originMode or (self.scanStats and self.scanStats.originMode)
+                      or nil,
+        outOfRadius = self.scanStats and self.scanStats.outOfRadius or nil,
+        anchorsFound = self.scanStats and self.scanStats.anchorsFound or nil,
+        candidates  = self.scanStats and self.scanStats.candidates or nil,
+        nearestRejectedStuds = self.scanStats
+                               and self.scanStats.nearestRejectedStuds or nil,
+        deferred    = self.subjectsDeferred,
+        cappedNearestStuds = self.rankStats and self.rankStats.cappedNearestStuds
+                             or nil,
+        admittedFarthestStuds = self.rankStats
+                                and self.rankStats.admittedFarthestStuds or nil,
+        -- [2.5.2/SCANCOST]  WHAT `lastScanMs` IS AND IS NOT.
+        --
+        -- `lastScanMs` above is WALL CLOCK across the scan coroutine, and that
+        -- coroutine spends most of it inside `task.wait()` on purpose. Read on
+        -- its own it says "the client froze for that long", which is FALSE and
+        -- was believed for a round. `scanCpuMs` is the only term that can
+        -- stall a frame; `scanYieldMs` + `scanYields` are the politeness, and
+        -- `scanYields x (1 / client fps)` reconstructs the difference.
+        -- `instances` is the divisor for every per-instance cost anyone will
+        -- ever want to derive from this, and its absence is why the first
+        -- attempt had to be reconstructed by regression against frame period.
+        instances   = self.scanStats and self.scanStats.instances or nil,
+        scanCpuMs   = _ms2(self.scanStats and self.scanStats.cpuMs),
+        scanYieldMs = _ms2(self.scanStats and self.scanStats.msYield),
+        scanYields  = self.scanStats and self.scanStats.yields or nil,
+        -- The phase split. GetDescendants is the unchunkable one.
+        msGetDesc   = _ms2(self.scanStats and self.scanStats.msGetDesc),
+        msClassify  = _ms2(self.scanStats and self.scanStats.msClassify),
+        msAssembly  = _ms2(self.scanStats and self.scanStats.msAssembly),
+        msAnchors   = _ms2(self.scanStats and self.scanStats.msAnchors),
+        msSort      = _ms2(self.scanStats and self.scanStats.msSort),
+        msPlayerSet = _ms2(self.scanStats and self.scanStats.msPlayerSet),
+    }
+end
+
+-- One row per tracked entity, grouped and ordered by source, plus the counters
+-- and the source-toggle states a reader needs to tell "nothing found" from
+-- "source is off". Returns a plain table; it touches nothing.
+function Tracker:rosterSnapshot(cfg)
+    cfg = cfg or {}
+    local now = os.clock()
+    -- FRESHNESS WINDOW for `emitting`. Three tick intervals, floored at 0.5 s.
+    -- One interval would flicker against the panel's own 0.2 s repaint and
+    -- against a recorder running behind its requested rate -- which is exactly
+    -- the state this panel exists to make visible, so the readout must not
+    -- itself become noise in it.
+    local rate = tonumber(cfg.TICK_RATE) or 30
+    if rate < 1 then rate = 1 end
+    local fresh = math.max(0.5, 3.0 / rate)
+
+    local origin, originMode = _captureOrigin()
+    local R = math.max(1, cfg.CAPTURE_RADIUS or 300)
+    local H = math.max(1.0, cfg.RADIUS_HYSTERESIS or 1.2)
+
+    local rows, counts = {}, {}
+    local total, emitting = 0, 0
+    for uid, e in pairs(self.tracked) do
+        local source
+        if uid == VIEWMODEL_UID then
+            source = "viewmodel"
+        elseif e.isSubject then
+            source = tostring(e.subjectKind or "subject")
+        else
+            source = "player"
+        end
+
+        -- Resolved ONCE per row: it is the only property-touching call in this
+        -- function and doing it twice would double the panel's whole cost.
+        -- `true` is `noWrite` -- see [2.5.3/ONEROSTER] above.
+        local anchor = self:_liveAnchor(e, true)
+
+        local dist, distLive = nil, false
+        if e.isSubject then
+            dist = e.lastDist
+        elseif origin ~= nil and anchor ~= nil then
+            local p = _anchorPos(anchor)
+            if p then
+                dist = (p - origin).Magnitude
+                distLive = true
+            end
+        end
+
+        local isEmitting = (e.lastSeenClock ~= nil)
+                           and ((now - e.lastSeenClock) <= fresh)
+        total = total + 1
+        if isEmitting then emitting = emitting + 1 end
+        counts[source] = (counts[source] or 0) + 1
+
+        -- [2.5.3/ONEROSTER] Slots whose part is not lost, by `_entityRecord`'s
+        -- OWN predicate (`partLost[i] ~= true`) rather than a second definition
+        -- of presence. Table reads only -- no `.Parent`, no `.Position` -- so
+        -- it does not put the panel back on the per-part cost curve the
+        -- discovery stall taught this project to stay off.
+        local refs, lost = e.refs or {}, e.partLost or {}
+        local present = 0
+        for i = 1, #refs do
+            if lost[i] ~= true then present = present + 1 end
+        end
+
+        rows[#rows + 1] = {
+            uid    = uid,
+            name   = e.displayName or ("uid " .. tostring(uid)),
+            source = source,
+            slots  = #refs,
+            present = present,
+            -- [2.5.3/ONEROSTER] the in-world overlay's fields, off the SAME
+            -- row the panel draws. `exempt` is the same fact as
+            -- `scope == "always"`, kept under the overlay's name because the
+            -- overlay's question is "does a band verdict apply to this?" and
+            -- the panel's is "what state is it in?".
+            exempt = not e.isSubject,
+            inScope = e.inScope ~= false,
+            anchor = anchor,
+            joints = (e.rig and e.rig.joints) and #e.rig.joints or 0,
+            seats  = e.seats and #e.seats or 0,
+            rev    = e.rev,
+            dist   = dist,
+            distLive = distLive,
+            -- "always" is not a synonym for "in". A player is not in scope;
+            -- a player is not SUBJECT to scope, and a panel that printed "in"
+            -- would be inviting the reader to believe a rule ran.
+            scope  = e.isSubject and ((e.inScope ~= false) and "in" or "out")
+                     or "always",
+            emitting = isEmitting,
+            ticks  = e.ticks or 0,
+            culled = e.culledTicks or 0,
+            live   = anchor ~= nil,
+        }
+        -- `band` from the ONE definition `_radiusVerdict` is built on, and
+        -- only where a distance exists. nil otherwise: `Tracker.rowState`
+        -- reads nil as "unknown" and says so instead of guessing.
+        local rr = rows[#rows]
+        rr.band = rr.dist and (Tracker.radiusBand(rr.dist, cfg)) or nil
+    end
+
+    table.sort(rows, function(x, y)
+        local ox = Tracker.ROSTER_ORDER[x.source] or 9
+        local oy = Tracker.ROSTER_ORDER[y.source] or 9
+        if ox ~= oy then return ox < oy end
+        local dx = x.dist or math.huge
+        local dy = y.dist or math.huge
+        if dx ~= dy then return dx < dy end
+        return x.uid < y.uid
+    end)
+
+    -- The camera is NOT a tracker entry -- the tick loop appends its own
+    -- `{cam=...}` column after `Tracker:snapshot` returns -- so it is reported
+    -- as its own thing rather than faked into a row. `readable` mirrors the
+    -- condition `captureCameraStr` actually fails on.
+    local camOk = false
+    do
+        local okc, c = pcall(function() return workspace.CurrentCamera end)
+        camOk = okc and c ~= nil
+    end
+    -- [2.5.3/CAMTICK] MEASURED, through the same freshness window every row
+    -- uses. This was the one field on this panel that was not derived from
+    -- the emit path, and it is not any more.
+    local camEmitting = (self.camLastClock ~= nil)
+                        and ((now - self.camLastClock) <= fresh)
+
+    return {
+        rows = rows, counts = counts, total = total, emitting = emitting,
+        health = self:healthCounters(),
+        scanBusy = self.scanBusy and true or false,
+        scanFailed = (self.scanStats and self.scanStats.scanFailed) and true or false,
+        originMode = originMode, originReadable = origin ~= nil,
+        radius = R, leaveRadius = R * H,
+        freshWindow = fresh,
+        -- Mirrors the exact guards in `Tracker:snapshot` and the tick loop, so
+        -- "0 vehicles" can be read as "none in range" and not confused with
+        -- "world subjects are switched off".
+        sources = {
+            players   = (cfg.SRC_PLAYER_PARTS ~= false),
+            viewmodel = (cfg.CAPTURE_VIEWMODEL ~= false),
+            subjects  = (cfg.SRC_SUBJECTS ~= false),
+            camera    = cfg.SRC_CAMERA and true or false,
+        },
+        cameraReadable = camOk,
+        cameraEmitting = camEmitting,
+        cameraTicks = self.camTicks or 0,
+    }
+end
+
 -- Build the rig payload. `sinceClock` (optional) excludes players not seen
 -- since that clock time — the tracker persists across recordings (for Instant
 -- Replay), so without this filter a recording's rig would include stale players
@@ -7841,6 +8593,14 @@ local function _capturePolicy(cfg)
         maxSubjectParts  = cfg.MAX_SUBJECT_PARTS,
         maxSubjects      = cfg.MAX_SUBJECTS,
         discoverIntervalSec = cfg.DISCOVER_INTERVAL,
+        -- [2.5.2/SCANCOST] said once, in the header, because a reader who
+        -- meets `discovery.lastScanMs` for the first time in an #H record has
+        -- no way to know it is not CPU. It is not. See discovery.scanCpuMs.
+        discoveryScanMsMeaning = "#H discovery.lastScanMs is WALL CLOCK across "
+            .. "the scan coroutine, which yields task.wait() every 2000 "
+            .. "instances -- one whole rendered frame per yield. The frame-"
+            .. "stalling part is discovery.scanCpuMs; the difference is "
+            .. "discovery.scanYieldMs over discovery.scanYields waits",
         -- [2.4.0/SCANRADIUS] + [2.4.0/NEARFIRST]. Stated because through 2.3.2
         -- this block described a policy the code did not implement: DISCOVERY
         -- had no distance test of any kind and the cap picked in hash order
@@ -8099,31 +8859,12 @@ function Session:writeHealth(t)
     -- different script, run twice, not on a sampling budget), so its cost goes
     -- into the file rather than into a comment claiming it is cheap.
     local tr = self.tracker
-    local disc = tr and {
-        scans       = tr.scanCount,
-        lastScanMs  = tr.scanMs and (math.floor(tr.scanMs * 100 + 0.5) / 100) or nil,
-        subjects    = tr.subjectsSeen,
-        cappedTicks = tr.subjectsCapped,
-        originBlind = tr.originUnreadableTicks,
-        rigsUnresolved = tr.scanStats and tr.scanStats.rigsUnresolved or nil,
-        oversize    = tr.scanStats and tr.scanStats.oversize or nil,
-        -- [2.4.0/SCANRADIUS] + [2.4.0/NEARFIRST]. What the radius gate and the
-        -- cap actually DID, per health tick, in the file. Without these a thin
-        -- subject list is indistinguishable from an empty world, which is
-        -- exactly the inference this project keeps getting wrong.
-        originMode  = tr.originMode or (tr.scanStats and tr.scanStats.originMode)
-                      or nil,
-        outOfRadius = tr.scanStats and tr.scanStats.outOfRadius or nil,
-        anchorsFound = tr.scanStats and tr.scanStats.anchorsFound or nil,
-        candidates  = tr.scanStats and tr.scanStats.candidates or nil,
-        nearestRejectedStuds = tr.scanStats
-                               and tr.scanStats.nearestRejectedStuds or nil,
-        deferred    = tr.subjectsDeferred,
-        cappedNearestStuds = tr.rankStats and tr.rankStats.cappedNearestStuds
-                             or nil,
-        admittedFarthestStuds = tr.rankStats
-                                and tr.rankStats.admittedFarthestStuds or nil,
-    } or nil
+    -- [2.5.2/ROSTER]  The discovery counters used to be built HERE, inline, and
+    -- the Record tab could not show them without a second copy of this table.
+    -- A second copy is how three headers in this file ended up claiming code
+    -- that did not exist. There is now one producer, `Tracker:healthCounters`,
+    -- and this record and the panel are the same object by construction.
+    local disc = tr and tr:healthCounters() or nil
     -- [2.5.0/JOINTS]  THE ALARM FOR THE FAILURE THIS FEATURE CAN HAVE.
     --
     -- `Motor6D.Transform` is written by the Animator. Nothing in this project
@@ -8915,6 +9656,14 @@ end
 
 function rec:Start()
     if self.session then return end
+    -- [2.5.1/STARTPOS] Where the recording began, in the SAME frame of
+    -- reference the radius rule uses (_captureOrigin: camera, then the local
+    -- HumanoidRootPart). Purely a readout for the Record tab: a user cannot
+    -- see studs, and every capture-policy question -- did I pass the leave
+    -- radius, did I come back inside the enter radius -- is a question about
+    -- this distance. Measuring it any other way would let the readout and the
+    -- rule disagree, which is the failure this project keeps finding.
+    self.startPos = (_captureOrigin())
     self:_rebuildEncoder()
     self.session = Session.new(FOLDER, self.cfg, self.cfg.DEBUG)
     local roster = {}
@@ -9747,6 +10496,12 @@ rec.conns.heartbeat = RunService.Heartbeat:Connect(function()
     local active = s or cfg.IR_ENABLED
     if not active then
         rec.nextTickAt = now  -- don't accumulate catchup while idle
+        -- [2.5.2/DEBUGVIEW] Nothing is tracked while idle, so nothing may be
+        -- labelled as if it were. `shown` gates it so the idle path stays two
+        -- table reads.
+        if rec.debugView and rec.debugView.shown then
+            pcall(rec.debugView.hide, rec.debugView)
+        end
         return
     end
 
@@ -9788,7 +10543,19 @@ rec.conns.heartbeat = RunService.Heartbeat:Connect(function()
         end
         if cfg.SRC_CAMERA then
             local camStr = captureCameraStr(rec.encode, cfg.POS_PRECISION)
-            if camStr then snapshot[#snapshot + 1] = { cam = camStr } end
+            if camStr then
+                snapshot[#snapshot + 1] = { cam = camStr }
+                -- [2.5.3/CAMTICK] Stamped HERE, on the one line that actually
+                -- appends a camera column, and nowhere else -- the same
+                -- discipline as `entry.lastSeenClock`. Before this the panel
+                -- inferred the camera was emitting from "a session exists",
+                -- which reports the SETTING and not the WRITE:
+                -- `captureCameraStr` returns nil when
+                -- `workspace.CurrentCamera` is nil and the frame gets no
+                -- chunk, and the readout said "emitting" straight through it.
+                rec.tracker.camLastClock = os.clock()
+                rec.tracker.camTicks = (rec.tracker.camTicks or 0) + 1
+            end
         end
 
         -- ============================================================
@@ -9852,6 +10619,19 @@ rec.conns.heartbeat = RunService.Heartbeat:Connect(function()
         end
     end
 
+    -- [2.5.2/DEBUGVIEW]  The live in-world view. AFTER the sample, so it reads
+    -- the Tracker state this frame actually produced, and behind a pcall so a
+    -- fault in a DEBUG READOUT can never take down a recording in progress --
+    -- the readout is the disposable half of that pair. With the setting off
+    -- the whole thing is two table reads and a branch: no pcall, no closure,
+    -- no allocation, and the BillboardGuis do not exist.
+    local dv = rec.debugView
+    if cfg.DEBUG_VIEW and dv then
+        pcall(dv.tick, dv, cfg, now, true)
+    elseif dv and dv.shown then
+        pcall(dv.hide, dv)
+    end
+
     if s and now - rec.lastFlushAt >= cfg.FLUSH_INTERVAL then
         s:flush(); s:flushDebug()
         rec.lastFlushAt = now
@@ -9873,6 +10653,9 @@ local THEME = {
     danger    = Color3.fromRGB(236, 90, 90),
     dangerHi  = Color3.fromRGB(246, 110, 110),
     success   = Color3.fromRGB(96, 220, 132),
+    -- [2.5.2/RECTAB] behind-but-not-broken. A rate at 0.9x request and a
+    -- discovery scan at a quarter of a frame are neither green nor red.
+    warn      = Color3.fromRGB(240, 190, 90),
     recording = Color3.fromRGB(236, 90, 90),
     standby   = Color3.fromRGB(150, 156, 168),
     titleBar  = Color3.fromRGB(24, 27, 33),
@@ -10066,6 +10849,347 @@ function Indicator:destroy()
 end
 
 ----------------------------------------------------------------
+-- [2.5.2/DEBUGVIEW]  LIVE IN-WORLD CAPTURE VIEW
+--
+-- "could you make objects that are being currently recorded display their
+-- status in 3d space? so i see live what is being recorded." Until now the
+-- Record tab showed ONE number -- "Players tracked" -- and since 2.2.0 added
+-- the discovery layer that number does not describe most of what is captured.
+--
+-- FOUR RULES THIS THING IS BUILT UNDER, each one a defect already paid for:
+--
+--  1. IT READS, IT DOES NOT MEASURE. Every value comes from
+--     `Tracker:debugRows`, which reads the entry fields the radius rule
+--     itself wrote. Nothing here recomputes a distance or re-evaluates a
+--     verdict. See the block on `debugRows` for field-by-field provenance.
+--  2. IT COSTS NOTHING WHILE OFF. The Heartbeat hook is
+--     `if cfg.DEBUG_VIEW and dv` -- two table reads and a branch. No pcall,
+--     no closure, no allocation, and the BillboardGuis are never created
+--     until the setting is turned on once.
+--  3. IT POOLS AND IT DIFFS. Billboards are created once, up to
+--     DEBUG_VIEW_MAX, and thereafter only re-pointed (`Adornee`) and
+--     re-labelled. Every write is guarded by a comparison against the value
+--     last written to that exact property, so a subject standing still costs
+--     comparisons and ZERO property writes. The timeline work measured a GUI
+--     element write at roughly 1.6 us plus about as much again in the 2D
+--     layout pass, and measured pooling beating rebuilding by a wide margin
+--     in three independent implementations -- so a rebuild-per-frame design
+--     was refused before it was written rather than after it was measured.
+--  4. IT SAYS WHEN IT IS CAPPED. The banner states drawn-vs-tracked on every
+--     update and turns red when the cap is biting. A view that silently drew
+--     the first N of M would be a worse lie than no view at all.
+--
+-- IT ALSO MEASURES ITSELF. `update` is timed on every call and the rolling
+-- mean and worst case go into the banner, in the game, at the subject count
+-- the user actually has -- because an offline harness can only measure the
+-- property-write half of the cost, never the render half.
+--
+-- WHAT IT DELIBERATELY DOES NOT DO: it does not parent anything into the
+-- world. Every BillboardGui lives in one Folder under `getUIParent()` and
+-- reaches its subject through `Adornee`. Inserting GUI instances into the
+-- characters and vehicles being recorded would mutate the world during a
+-- capture, and the recorder's own `_appendNewParts` and discovery walk would
+-- then be walking instances the debug view created.
+--
+-- IT LIVES ON `rec` rather than in a file-scope local, and that is MEASURED,
+-- not stylistic: Luau allows 200 locals per function, this file is one
+-- function, and it was at 199. See Tracker.radiusBounds.
+----------------------------------------------------------------
+rec.debugView = {
+    folder  = nil,
+    banner  = nil,
+    pool    = {},          -- [i] = { bb, bg, stroke, title, detail, cached... }
+    shown   = false,
+    nextAt  = 0,
+    updates = 0, sumMs = 0, maxMs = 0, lastMs = 0,
+    W = 236, H = 36,       -- label size in pixels
+
+    -- The colour key. The three that are not obvious ARE the feature:
+    --   band     in the dead band AND still recording -- the state a user has
+    --            no other way to perceive.
+    --   pending  inside the ENTER radius and NOT recording. Should last one
+    --            frame. If it is readable, admission is not happening per
+    --            frame.
+    --   over     past the LEAVE radius and STILL recording. That is criterion
+    --            2's failure, live: the first real Brookhaven recording
+    --            measured uid -1014 at 360.726 studs against a 360 leave
+    --            radius.
+    COL = {
+        exempt  = Color3.fromRGB( 88, 142, 252),  -- player/viewmodel: never culled
+        inside  = Color3.fromRGB( 96, 220, 132),  -- inside enter radius, recording
+        band    = Color3.fromRGB(240, 190,  70),  -- DEAD BAND, still recording
+        pending = Color3.fromRGB(206, 130, 246),  -- inside enter radius, NOT recording
+        waiting = Color3.fromRGB(150, 156, 168),  -- dead band, not recording
+        outNot  = Color3.fromRGB(110,  96,  96),  -- past leave radius, not recording
+        over    = Color3.fromRGB(236,  90,  90),  -- past leave radius, STILL recording
+        unknown = Color3.fromRGB(180, 120, 220),  -- distance not known to the rule
+    },
+    BAND_TEXT = { ["in"] = "IN", band = "DEAD BAND", out = "PAST LEAVE" },
+
+    -- [2.5.3/DVALERT] Short names for the banner's hidden-row census. Keyed
+    -- by `Tracker.rowState`, same as COL, so a state can never acquire a
+    -- colour and no name or the reverse.
+    STATE_TAG = {
+        exempt = "exempt", inside = "in", band = "dead-band",
+        pending = "IN-NOT-REC", waiting = "band-not-rec",
+        outNot = "out", over = "PAST-LEAVE-REC", unknown = "unknown",
+    },
+}
+
+-- [2.5.3/DVALERT] The state tree that used to live here is now
+-- `Tracker.rowState`, because `Tracker:debugRows` needs the same answer to
+-- decide what the cap may not hide, and two copies of it would have been two
+-- opinions. `COL` is keyed by exactly the names that function returns.
+function rec.debugView:_colour(r)
+    return self.COL[r.state or Tracker.rowState(r)] or self.COL.unknown
+end
+
+function rec.debugView:_ensureGui()
+    if self.folder and self.folder.Parent then return end
+    local parent = getUIParent()
+    if not parent then return end
+    -- A Folder, not a ScreenGui: a BillboardGui is itself a LayerCollector and
+    -- must not be nested inside another one.
+    self.folder = mk("Folder", { Name = "ROCORDER_DebugView" })
+    self.folder.Parent = parent
+    self.pool = {}
+
+    local bgui = mk("ScreenGui", {
+        Name           = "Banner",
+        DisplayOrder   = 999985,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, self.folder)
+    local box = mk("Frame", {
+        Name                   = "Box",
+        AnchorPoint            = Vector2.new(0.5, 0),
+        Position               = UDim2.new(0.5, 0, 0, 8),
+        Size                   = UDim2.fromOffset(620, 24),
+        BackgroundColor3       = THEME.bg,
+        BackgroundTransparency = 0.25,
+        BorderSizePixel        = 0,
+    }, bgui)
+    corner(box, 6)
+    self.banner = mk("TextLabel", {
+        Name                   = "Text",
+        BackgroundTransparency = 1,
+        Size                   = UDim2.fromScale(1, 1),
+        Font                   = THEME.fontMono,
+        TextSize               = 13,
+        TextColor3             = THEME.subtext,
+        Text                   = "",
+    }, box)
+    self.bannerText  = ""
+    self.bannerColor = THEME.subtext
+end
+
+function rec.debugView:_slot(i)
+    local s = self.pool[i]
+    if s then return s end
+    local bb = mk("BillboardGui", {
+        Name           = "DV" .. i,
+        Size           = UDim2.fromOffset(self.W, self.H),
+        StudsOffset    = Vector3.new(0, 3.4, 0),
+        AlwaysOnTop    = true,
+        LightInfluence = 0,
+        Enabled        = false,
+    }, self.folder)
+    local bg = mk("Frame", {
+        Size                   = UDim2.fromScale(1, 1),
+        BackgroundColor3       = THEME.bg,
+        BackgroundTransparency = 0.25,
+        BorderSizePixel        = 0,
+    }, bb)
+    corner(bg, 5)
+    local st = mk("UIStroke", {
+        Color = THEME.border, Thickness = 2,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, bg)
+    -- No UIListLayout on purpose: a layout is a per-change 2D pass and two
+    -- labels at fixed offsets need none.
+    local title = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position       = UDim2.fromOffset(6, 1),
+        Size           = UDim2.new(1, -12, 0, 16),
+        Font           = THEME.fontBold, TextSize = 13,
+        TextColor3     = THEME.text, Text = "",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate   = Enum.TextTruncate.AtEnd,
+    }, bg)
+    local detail = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position       = UDim2.fromOffset(6, 17),
+        Size           = UDim2.new(1, -12, 0, 16),
+        Font           = THEME.fontMono, TextSize = 12,
+        TextColor3     = THEME.subtext, Text = "",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate   = Enum.TextTruncate.AtEnd,
+    }, bg)
+    s = { bb = bb, bg = bg, stroke = st, title = title, detail = detail,
+          cTitle = "", cDetail = "", cColor = THEME.border,
+          cAdornee = nil, cEnabled = false }
+    self.pool[i] = s
+    return s
+end
+
+function rec.debugView:hide()
+    self.shown = false
+    for i = 1, #self.pool do
+        local s = self.pool[i]
+        if s.cEnabled then
+            s.bb.Enabled = false; s.cEnabled = false
+            s.bb.Adornee = nil;   s.cAdornee = nil
+        end
+    end
+    if self.banner and self.bannerText ~= "" then
+        self.banner.Text = ""; self.bannerText = ""
+    end
+end
+
+function rec.debugView:update(cfg)
+    self:_ensureGui()
+    if not self.folder then return end
+    local cap = math.max(1, math.floor(cfg.DEBUG_VIEW_MAX or 24))
+    -- [2.5.3/DVALERT] `census` is taken over the UNTRUNCATED set.
+    local rows, total, census = rec.tracker:debugRows(cfg, cap)
+    local drawn = 0
+    for i = 1, #rows do
+        local r = rows[i]
+        -- A row with no live anchor has nothing in the world to hang a label
+        -- on. It is still counted in `total`, so the banner shows it as
+        -- undrawn instead of the row quietly vanishing.
+        if r.anchor then
+            drawn = drawn + 1
+            local s = self:_slot(drawn)
+            if s.cAdornee ~= r.anchor then
+                s.bb.Adornee = r.anchor; s.cAdornee = r.anchor
+            end
+            if not s.cEnabled then
+                s.bb.Enabled = true; s.cEnabled = true
+            end
+            local nm = r.name
+            if #nm > 18 then nm = nm:sub(1, 17) .. "..." end
+            -- [2.5.3/ONEROSTER] `r.source`, not `r.kind`: one name for
+            -- one concept now that one function produces it.
+            local title = fmt("%s  %s  uid %d", r.source, nm, r.uid)
+            local dtxt
+            if r.dist == nil then
+                dtxt = "dist unknown"
+            else
+                -- Whole studs on purpose: the underlying float changes every
+                -- frame while walking, and writing text only when the
+                -- DISPLAYED value changes is the difference between ~5 writes
+                -- a second and one per update.
+                dtxt = fmt("%d studs", math.floor(r.dist + 0.5))
+            end
+            local detail
+            if r.exempt then
+                detail = fmt("%s  never culled  %d/%d slots  REC",
+                    dtxt, r.present, r.slots)
+            else
+                detail = fmt("%s  %s  %d/%d slots  %s", dtxt,
+                    self.BAND_TEXT[r.band or ""] or "?",
+                    r.present, r.slots,
+                    r.inScope and "REC" or fmt("not rec (%d culled)", r.culled))
+            end
+            if s.cTitle  ~= title  then s.title.Text  = title;  s.cTitle  = title  end
+            if s.cDetail ~= detail then s.detail.Text = detail; s.cDetail = detail end
+            local col = self:_colour(r)
+            if s.cColor ~= col then
+                s.stroke.Color = col; s.detail.TextColor3 = col; s.cColor = col
+            end
+        end
+    end
+    for i = drawn + 1, #self.pool do
+        local s = self.pool[i]
+        if s.cEnabled then
+            s.bb.Enabled = false; s.cEnabled = false
+            s.bb.Adornee = nil;   s.cAdornee = nil
+        end
+    end
+
+    if self.banner then
+        local R, L = Tracker.radiusBounds(cfg)
+        local capped = total > cap
+        local mean = (self.updates > 0) and (self.sumMs / self.updates) or 0
+        -- [2.5.3/DVALERT]  SAY WHAT IS HIDDEN, NOT ONLY HOW MUCH.
+        -- "(CAPPED at 24)" was count-honest and state-silent: it was the
+        -- banner shown while all six past-the-leave-radius subjects were
+        -- undrawn. Alert states are now promoted into the window, so a hidden
+        -- alert means the window is FULL of alerts -- the loudest state this
+        -- view has -- and it gets named first and explicitly.
+        local capTxt = ""
+        if capped and census then
+            local parts = {}
+            for _, st in ipairs({ "over", "pending" }) do
+                local n = census.hiddenBy[st]
+                if n and n > 0 then
+                    parts[#parts + 1] = fmt("%d %s", n,
+                        self.STATE_TAG[st] or st)
+                end
+            end
+            local other = (census.hidden or 0) - (census.hiddenAlert or 0)
+            if other > 0 then parts[#parts + 1] = fmt("%d other", other) end
+            capTxt = fmt("  (CAPPED at %d; %d hidden: %s)", cap,
+                census.hidden or 0,
+                (#parts > 0) and table.concat(parts, ", ") or "none")
+        elseif capped then
+            capTxt = fmt("  (CAPPED at %d)", cap)
+        end
+        -- Alerts DRAWN are stated too, because the whole point of the promotion
+        -- is that the user can see they exist without counting labels.
+        local alertTxt = ""
+        if census then
+            local shown = 0
+            for _, st in ipairs({ "over", "pending" }) do
+                local n = (census.by[st] or 0) - (census.hiddenBy[st] or 0)
+                shown = shown + math.max(0, n)
+            end
+            if shown > 0 then
+                alertTxt = fmt("   ALERT %d", shown)
+            end
+        end
+        local txt = fmt(
+            "ROCORDER live view   drawn %d / tracked %d%s%s   enter %d / leave %d"
+         .. "   view %.2f ms avg, %.2f ms worst",
+            drawn, total, capTxt, alertTxt,
+            R, math.floor(L + 0.5), mean, self.maxMs)
+        if self.bannerText ~= txt then
+            self.banner.Text = txt; self.bannerText = txt
+        end
+        local bc = (capped or alertTxt ~= "") and THEME.danger or THEME.subtext
+        if self.bannerColor ~= bc then
+            self.banner.TextColor3 = bc; self.bannerColor = bc
+        end
+    end
+    self.shown = true
+end
+
+-- Throttled entry point. Timed, because the brief that asked for this view
+-- said "MEASURE ITS COST", and a number the feature reports about itself at
+-- the user's real subject count beats one an offline harness infers.
+function rec.debugView:tick(cfg, now, active)
+    if not active then
+        if self.shown then self:hide() end
+        return
+    end
+    local hz = math.max(1, math.min(60, cfg.DEBUG_VIEW_HZ or 5))
+    if now < (self.nextAt or 0) then return end
+    self.nextAt = now + 1 / hz
+    local t0 = os.clock()
+    self:update(cfg)
+    local ms = (os.clock() - t0) * 1000
+    self.lastMs  = ms
+    self.updates = self.updates + 1
+    self.sumMs   = self.sumMs + ms
+    if ms > self.maxMs then self.maxMs = ms end
+end
+
+function rec.debugView:destroy()
+    if self.folder then pcall(function() self.folder:Destroy() end) end
+    self.folder, self.banner, self.pool, self.shown = nil, nil, {}, false
+end
+
+----------------------------------------------------------------
 -- UI: build
 ----------------------------------------------------------------
 local UI = {
@@ -10178,6 +11302,10 @@ local function buildStatusPanel(parent)
             TextColor3 = THEME.text, BackgroundTransparency = 1,
             Position = UDim2.fromOffset(130, 0),
             Size = UDim2.new(1, -130, 1, 0),
+            -- [2.5.2/RECTAB] these rows were built when every value was short.
+            -- `Tracked` now carries a per-source breakdown; a TextLabel draws
+            -- past its own bounds rather than clipping, so say so explicitly.
+            TextTruncate = Enum.TextTruncate.AtEnd,
             TextXAlignment = Enum.TextXAlignment.Left }, f)
         return val
     end
@@ -10185,7 +11313,10 @@ local function buildStatusPanel(parent)
         time    = detailRow("Elapsed",         1),
         ticks   = detailRow("Ticks / size",    2),
         buffer  = detailRow("Replay buffer",   3),
-        tracked = detailRow("Players tracked", 4),
+        -- [2.5.2/RECTAB] was "Players tracked", from the era when players
+        -- were the only source. It now carries the per-source breakdown.
+        tracked = detailRow("Tracked", 4),
+        distance = detailRow("From start", 5),
     }
     return { panel = panel, statusLabel = statusLabel, dot = dot, fields = v }
 end
@@ -10223,6 +11354,223 @@ local function buildPlayerFilterPanel(view, order)
 
     return { panel = panel, summary = summary, rowsHost = rowsHost,
              rows = {}, nextOrder = 0 }
+end
+
+
+-- ----------------------------------------------------------------------------
+-- [2.5.2/RECTAB]  THE RECORD TAB'S DEBUG PANELS.
+--
+-- The complaint that produced these, in the user's words: "the record tab
+-- doesnt really show me anything it records. before it was obvious because it
+-- showed the players that it is recording, but now that we have more sources i
+-- would want a better debug way of seeing stuff."
+--
+-- That is a correct report of a real regression in usefulness. The panel said
+-- "Players tracked: 4" in a world that has had players, discovered rigs,
+-- vehicles, skinned meshes, moving assemblies, a viewmodel and a camera since
+-- 2.2.0, and it said nothing at all about the counters `#H` has been carrying
+-- the whole time. A quarter-second discovery stall every three seconds was
+-- invisible for months because `lastScanMs` was in every health record and on
+-- no screen.
+--
+-- Two panels, both fed by ONE `Tracker:rosterSnapshot` per repaint:
+--
+--   HEALTH   the numbers that decide whether the file is worth keeping -- the
+--            achieved rate, the pad fraction, the discovery scan cost stated
+--            IN FRAMES as well as in milliseconds, and the refusal and
+--            blindness counters. Plus the panel's own cost, because an
+--            instrument that does not measure itself is how this was missed.
+--   SOURCES  one row per tracked entity, grouped by source, each row carrying
+--            distance, slot/joint counts, scope, and whether it is CURRENTLY
+--            REACHING THE FILE. A group whose source is switched off says so,
+--            so "0 vehicles" can never be misread as "no vehicles nearby".
+--
+-- Both pool: rows and group headers are created once per key and re-texted
+-- after that, and every write is guarded by a comparison. Roblox GUI writes
+-- were measured at roughly 1.6 us each plus about as much again in the 2D
+-- layout pass, so an unguarded repaint of 70 rows x 4 properties is real frame
+-- time, and this panel of all panels does not get to add frame time silently.
+--
+-- ONE chunk-level local for the whole thing. rocorder.lua already declares 205
+-- locals at chunk scope; a debug panel is not worth spending that budget on.
+local RECTAB = {}
+
+-- Guarded property writes. A no-op assignment to a GUI property still dirties
+-- the layout, so the comparison IS the optimisation, not noise around it.
+function RECTAB.setTxt(lbl, s)
+    if lbl.Text ~= s then lbl.Text = s end
+end
+function RECTAB.setCol(lbl, c)
+    if c and lbl.TextColor3 ~= c then lbl.TextColor3 = c end
+end
+function RECTAB.setOrder(o, n)
+    if o.LayoutOrder ~= n then o.LayoutOrder = n end
+end
+
+-- A titled panel of label/value lines. `keys` is an ordered array of
+-- {key, label}; the value labels come back keyed by `key`.
+function RECTAB.kv(parent, order, title, subtitle, keys)
+    local panel = mk("Frame", {
+        BackgroundColor3 = THEME.panel, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = order }, parent)
+    corner(panel, 8); pad(panel, 14, 12, 14, 12); vlist(panel, 6)
+
+    mk("TextLabel", { Text = title, Font = THEME.fontBold, TextSize = 13,
+        TextColor3 = THEME.accent, BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 16), TextXAlignment = Enum.TextXAlignment.Left,
+        LayoutOrder = 1 }, panel)
+    if subtitle and subtitle ~= "" then
+        mk("TextLabel", { Text = subtitle, Font = THEME.fontReg, TextSize = 10,
+            TextColor3 = THEME.subtext, BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 24), TextWrapped = true,
+            TextYAlignment = Enum.TextYAlignment.Top,
+            TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2 }, panel)
+    end
+
+    local host = mk("Frame", { BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = 3 }, panel)
+    vlist(host, 3)
+
+    local v = {}
+    for i, kd in ipairs(keys) do
+        local f = mk("Frame", { BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 16), LayoutOrder = i }, host)
+        mk("TextLabel", { Text = kd[2], Font = THEME.fontReg, TextSize = 11,
+            TextColor3 = THEME.subtext, BackgroundTransparency = 1,
+            Size = UDim2.fromOffset(78, 16),
+            TextXAlignment = Enum.TextXAlignment.Left }, f)
+        v[kd[1]] = mk("TextLabel", { Text = "\xE2\x80\x94", Font = THEME.fontMono,
+            TextSize = 11, TextColor3 = THEME.text, BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(78, 0), Size = UDim2.new(1, -78, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd }, f)
+    end
+    return { panel = panel, v = v }
+end
+
+function RECTAB.health(parent, order)
+    return RECTAB.kv(parent, order, "Capture health",
+        "the recorder's own counters, the ones `#H` has always carried and no "
+            .. "screen ever showed. The scan line is the 252 ms one.",
+        {
+            { "rate",     "Rate"       },
+            { "scan",     "Discovery"  },
+            { "subjects", "Subjects"   },
+            { "blind",    "Blind"      },
+            { "panel",    "This panel" },
+        })
+end
+
+-- Fixed group order. A group exists on screen whether or not it has rows,
+-- because "no vehicles found" and "world subjects are switched off" are
+-- different facts and the old panel could express neither of them.
+RECTAB.GROUPS = {
+    { key = "player",    label = "PLAYERS",    src = "players"   },
+    { key = "viewmodel", label = "VIEWMODEL",  src = "viewmodel" },
+    { key = "rig",       label = "NPC RIGS",   src = "subjects"  },
+    { key = "vehicle",   label = "VEHICLES",   src = "subjects"  },
+    { key = "skinned",   label = "SKINNED",    src = "subjects"  },
+    { key = "assembly",  label = "ASSEMBLIES", src = "subjects"  },
+    { key = "camera",    label = "CAMERA",     src = "camera"    },
+}
+
+-- [2.5.3/UNLISTED]  THE GROUP LIST IS DERIVED FROM THE ROWS, NOT ONLY FROM
+-- THE LITERAL ABOVE.
+--
+-- Both readers used to iterate `RECTAB.GROUPS` and draw `byGroup[gd.key]`. A
+-- row whose `source` is not one of those seven keys was therefore built by
+-- `rosterSnapshot`, counted in `total` and in `emitting`, and DRAWN BY
+-- NOTHING -- invisible, with the totals quietly failing to add up. The
+-- classifier's own fallback (`e.subjectKind or "subject"`) produces exactly
+-- such a key whenever a subject reaches the tracker without a kind, and so
+-- does any kind added to `Subjects.scan` after this literal was written.
+--
+-- A panel that can hide a row is the defect this panel exists to prevent, so
+-- the list is now GROUPS plus every source the snapshot actually contains.
+-- An unlisted key gets a header of its own, named and coloured as a fault:
+-- the row is visible AND the reason it was nearly invisible is on screen.
+-- `src = nil` means "no source toggle governs this" -- the rows exist, so
+-- something produced them, and guessing which toggle would be inventing.
+function RECTAB.groupList(roster)
+    local out, named = {}, {}
+    for _, gd in ipairs(RECTAB.GROUPS) do
+        out[#out + 1] = gd
+        named[gd.key] = true
+    end
+    local extra = {}
+    for _, r in ipairs(roster.rows) do
+        if not named[r.source] then
+            named[r.source] = true
+            extra[#extra + 1] = r.source
+        end
+    end
+    if #extra == 0 then return out end
+    table.sort(extra)
+    for _, k in ipairs(extra) do
+        out[#out + 1] = { key = k, unlisted = true, src = nil,
+            label = string.upper(tostring(k)) .. "  (UNLISTED SOURCE)" }
+    end
+    return out
+end
+
+-- One pooled entity row: state dot, name, right-aligned mono metrics.
+function RECTAB.row(host)
+    local frame = mk("Frame", { BackgroundColor3 = THEME.bg,
+        BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 18) }, host)
+    corner(frame, 4)
+    local dot = mk("Frame", { Size = UDim2.fromOffset(6, 6),
+        Position = UDim2.fromOffset(6, 6), BackgroundColor3 = THEME.standby,
+        BorderSizePixel = 0 }, frame)
+    corner(dot, 3)
+    local name = mk("TextLabel", { Text = "", Font = THEME.fontReg,
+        TextSize = 11, TextColor3 = THEME.text, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(17, 0), Size = UDim2.new(0.42, -17, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd }, frame)
+    local meta = mk("TextLabel", { Text = "", Font = THEME.fontMono,
+        TextSize = 11, TextColor3 = THEME.subtext, BackgroundTransparency = 1,
+        Position = UDim2.new(0.42, 0, 0, 0), Size = UDim2.new(0.58, -6, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd }, frame)
+    return { frame = frame, dot = dot, name = name, meta = meta }
+end
+
+function RECTAB.sources(parent, order)
+    local panel = mk("Frame", {
+        BackgroundColor3 = THEME.panel, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = order }, parent)
+    corner(panel, 8); pad(panel, 14, 12, 14, 12); vlist(panel, 6)
+
+    mk("TextLabel", { Text = "Sources \xE2\x80\x94 what is being recorded",
+        Font = THEME.fontBold, TextSize = 13, TextColor3 = THEME.accent,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1 }, panel)
+
+    local summary = mk("TextLabel", { Text = "", Font = THEME.fontMono,
+        TextSize = 11, TextColor3 = THEME.text, BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 14),
+        TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2 }, panel)
+
+    mk("TextLabel", {
+        Text = "row \xE2\x86\x92  distance \xC2\xB7 slots/joints \xC2\xB7 scope "
+            .. "\xC2\xB7 state.   * marks a distance measured right now "
+            .. "(players are never radius-culled); a bare number is the radius "
+            .. "rule's own last comparison.",
+        Font = THEME.fontReg, TextSize = 10, TextColor3 = THEME.subtext,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 26),
+        TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+        TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 3 }, panel)
+
+    local rowsHost = mk("Frame", { BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = 4 }, panel)
+    vlist(rowsHost, 2)
+
+    return { panel = panel, summary = summary, rowsHost = rowsHost,
+             rows = {}, heads = {} }
 end
 
 local function buildRecordView(parent)
@@ -10281,15 +11629,22 @@ local function buildRecordView(parent)
     recordBtn.MouseButton1Click:Connect(function() rec:Toggle() end)
     replayBtn.MouseButton1Click:Connect(function() rec:SaveReplay() end)
 
+    ---- [2.5.2/RECTAB] Capture health + the live source list ----
+    local health  = RECTAB.health(view, 5)
+    local sources = RECTAB.sources(view, 6)
+
     ---- Players panel: live roster + per-player record include/exclude ----
-    local filter = buildPlayerFilterPanel(view, 5)
+    -- Kept, and kept FIRST-CLASS: tap-to-include/exclude is how the user
+    -- selects "only me", and the source list above is a reader, not a
+    -- replacement for it. Moved to LayoutOrder 7 to sit under the panels.
+    local filter = buildPlayerFilterPanel(view, 7)
 
     ---- Assets panel: aggregate progress + per-player breakdown ----
     local assetPanel = mk("Frame", {
         BackgroundColor3 = THEME.panel, BorderSizePixel = 0,
         Size = UDim2.new(1, 0, 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
-        LayoutOrder = 6,
+        LayoutOrder = 8,
     }, view)
     corner(assetPanel, 8); pad(assetPanel, 14, 12, 14, 12); vlist(assetPanel, 8)
 
@@ -10335,6 +11690,7 @@ local function buildRecordView(parent)
         recordBtn = recordBtn, replayBtn = replayBtn,
         irToggle = irToggle, refreshIrToggle = refreshIrToggle,
         filter = filter,
+        health = health, sources = sources,
         assetPanel = assetPanel,
         assetHeadline = assetHeadline,
         assetStats = assetStats,
@@ -11584,6 +12940,292 @@ function UI:_refreshPlayerFilter()
     end
 end
 
+
+-- [2.5.2/RECTAB]  LIVE HEALTH READOUT.
+--
+-- THRESHOLDS, AND WHY THEY ARE DERIVED. A colour that fires on the normal case
+-- gets ignored, which is the same end state as having no colour at all.
+--
+--   * amber on a rate below 29/30 of the requested one. That is
+--     `RATE_AGREE_LO` in recorder_v2/validate_latest.py, RECOMPUTED here from
+--     its own derivation -- one dropped frame in thirty -- rather than copied
+--     as a literal. Copying that literal is a mistake this project has already
+--     made once and it was 0.069% wide of the sentence describing it. So the
+--     live panel goes amber at the point the offline gate would begin
+--     disagreeing with the file's declared rate, not at a number somebody
+--     liked the look of.
+--   * red on a discovery scan costing a WHOLE FRAME at the requested rate,
+--     amber at a quarter of one. 1000/TICK_RATE ms is the entire frame budget
+--     and the scan is synchronous. The user's measured 252 ms at 30 Hz is 7.57
+--     whole frames; this prints that sentence rather than a millisecond count
+--     with nothing to compare it against.
+--   * the pad fraction is `padSlots / (tickCount + padSlots)`, the SAME
+--     expression the Files tab prints for a saved recording, so the live
+--     reading and the file's reading cannot disagree.
+function UI:_refreshHealth(roster)
+    local ctl = self.recordCtl
+    if not ctl or not ctl.health then return end
+    local setTxt, setCol = RECTAB.setTxt, RECTAB.setCol
+    local v = ctl.health.v
+    local h = roster.health or {}
+    local want = tonumber(rec.cfg.TICK_RATE) or 30
+    if want < 1 then want = 1 end
+    local frameMs = 1000.0 / want
+    local rateAgreeLo = (30.0 - 1.0) / 30.0
+
+    local s = rec.session
+    if s then
+        local el = s:elapsed()
+        local ach = el > 0 and (s.tickCount / el) or 0
+        local padded = s.padSlots or 0
+        local tot = (s.tickCount or 0) + padded
+        local pct = tot > 0 and (100.0 * padded / tot) or 0
+        setTxt(v.rate, fmt(
+            "%.2f / %d Hz  \xC2\xB7  %d padded (%.1f%%)  \xC2\xB7  %d f  \xC2\xB7  %s",
+            ach, want, padded, pct, s.tickCount or 0,
+            humanBytes(s.bytesWritten or 0)))
+        local col = THEME.success
+        if ach < want * 0.8 or pct >= 10 then
+            col = THEME.danger
+        elseif ach < want * rateAgreeLo or padded > 0 then
+            col = THEME.warn
+        end
+        setCol(v.rate, col)
+    elseif rec.cfg.IR_ENABLED and rec.replay then
+        setTxt(v.rate, fmt(
+            "instant replay buffering  \xC2\xB7  %.1f s  \xC2\xB7  %d frames",
+            rec.replay:seconds(), rec.replay.count))
+        setCol(v.rate, THEME.subtext)
+    else
+        setTxt(v.rate, "idle")
+        setCol(v.rate, THEME.subtext)
+    end
+
+    if roster.scanFailed then
+        setTxt(v.scan, "*** SCAN FAILED \xE2\x80\x94 the subject list is stale ***")
+        setCol(v.scan, THEME.danger)
+    elseif h.lastScanMs then
+        local ms = h.lastScanMs
+        setTxt(v.scan, fmt(
+            "%.1f ms = %.2f frames @ %d Hz  \xC2\xB7  %d scans  \xC2\xB7  every %.1f s%s",
+            ms, ms / frameMs, want, h.scans or 0,
+            tonumber(rec.cfg.DISCOVER_INTERVAL) or 3.0,
+            roster.scanBusy and "  \xC2\xB7  SCANNING" or ""))
+        local col = THEME.success
+        if ms >= frameMs then col = THEME.danger
+        elseif ms >= frameMs * 0.25 then col = THEME.warn end
+        setCol(v.scan, col)
+    elseif not roster.sources.subjects then
+        setTxt(v.scan, "world subjects OFF \xE2\x80\x94 no discovery scan runs")
+        setCol(v.scan, THEME.subtext)
+    else
+        setTxt(v.scan, "no scan has completed yet")
+        setCol(v.scan, THEME.subtext)
+    end
+
+    setTxt(v.subjects, fmt(
+        "%d seen  \xC2\xB7  %d candidates  \xC2\xB7  %d refused by radius  "
+        .. "\xC2\xB7  %d deferred  \xC2\xB7  %d cap ticks",
+        h.subjects or 0, h.candidates or 0, h.outOfRadius or 0,
+        h.deferred or 0, h.cappedTicks or 0))
+    setCol(v.subjects, ((h.deferred or 0) > 0 or (h.cappedTicks or 0) > 0)
+        and THEME.warn or THEME.text)
+
+    setTxt(v.blind, fmt(
+        "origin %s  \xC2\xB7  %d blind ticks  \xC2\xB7  %d rigs unresolved  "
+        .. "\xC2\xB7  %d oversize",
+        tostring(roster.originMode or h.originMode or "?"),
+        h.originBlind or 0, h.rigsUnresolved or 0, h.oversize or 0))
+    local bcol = THEME.text
+    if not roster.originReadable then
+        bcol = THEME.danger
+    elseif (h.originBlind or 0) > 0 or (h.rigsUnresolved or 0) > 0 then
+        bcol = THEME.warn
+    end
+    setCol(v.blind, bcol)
+
+    -- THE PANEL MEASURES ITSELF, because the overlay rule applies here too and
+    -- this is the panel whose whole purpose is showing a cost nobody measured.
+    -- `max` includes the very first repaint -- the one that CONSTRUCTS every
+    -- row -- and that is stated rather than filtered out, because filtering it
+    -- would be the instrument flattering itself.
+    local n = self._panelN or 0
+    if n > 0 then
+        setTxt(v.panel, fmt(
+            "%.3f ms last  \xC2\xB7  %.3f avg  \xC2\xB7  %.3f max (incl. first "
+            .. "build)  \xC2\xB7  %d repaints",
+            self._panelMs or 0, (self._panelSum or 0) / n,
+            self._panelMax or 0, n))
+        setCol(v.panel, ((self._panelMs or 0) >= frameMs * 0.25)
+            and THEME.warn or THEME.success)
+    else
+        setTxt(v.panel, "measuring\xE2\x80\xA6")
+        setCol(v.panel, THEME.subtext)
+    end
+end
+
+-- [2.5.2/RECTAB]  THE LIVE SOURCE LIST.
+--
+-- Rows and group headers are pooled and keyed (by uid, and by group key), so a
+-- repaint re-texts what already exists and only constructs for a genuinely new
+-- entity. Every write goes through the guarded setters. A row is dropped only
+-- when its uid leaves `Tracker.tracked` -- NOT when it stops emitting, because
+-- "present but silent" is the state worth seeing and deleting the row is
+-- exactly how you hide it.
+function UI:_refreshSources(roster)
+    local ctl = self.recordCtl
+    if not ctl or not ctl.sources then return end
+    local setTxt, setCol, setOrder = RECTAB.setTxt, RECTAB.setCol, RECTAB.setOrder
+    local sp = ctl.sources
+    local writing = (rec.session ~= nil)
+        or (rec.cfg.IR_ENABLED and rec.replay ~= nil)
+
+    setTxt(sp.summary, fmt(
+        "%d entities  \xC2\xB7  %d emitting  \xC2\xB7  radius %d enter / %d leave"
+        .. "  \xC2\xB7  origin %s",
+        roster.total, roster.emitting,
+        math.floor(roster.radius + 0.5), math.floor(roster.leaveRadius + 0.5),
+        tostring(roster.originMode)))
+    -- Writing a file, entities tracked, and NONE of them reaching it: the
+    -- failure this whole panel exists to make impossible to miss.
+    setCol(sp.summary, (writing and roster.total > 0 and roster.emitting == 0)
+        and THEME.danger or THEME.text)
+
+    local byGroup = {}
+    for _, r in ipairs(roster.rows) do
+        local g = byGroup[r.source]
+        if not g then g = {}; byGroup[r.source] = g end
+        g[#g + 1] = r
+    end
+
+    -- [2.5.3/UNLISTED] derived from the snapshot, so no row can be silently
+    -- undrawn. Headers are pooled by key and reaped below when a key leaves.
+    local groups = RECTAB.groupList(roster)
+    local seenHead = {}
+    local seen, order = {}, 0
+    for _, gd in ipairs(groups) do
+        order = order + 1
+        seenHead[gd.key] = true
+        local head = sp.heads[gd.key]
+        if not head then
+            head = mk("TextLabel", { Font = THEME.fontBold, TextSize = 10,
+                TextColor3 = THEME.subtext, BackgroundTransparency = 1,
+                Size = UDim2.new(1, 0, 0, 14),
+                TextXAlignment = Enum.TextXAlignment.Left }, sp.rowsHost)
+            sp.heads[gd.key] = head
+        end
+        setOrder(head, order)
+
+        -- `src == nil` is an unlisted group: no toggle governs it, and the
+        -- rows are right there, so it is on by definition.
+        local on = (gd.src == nil) or roster.sources[gd.src]
+        local list = byGroup[gd.key] or {}
+        local nEmit = 0
+        for _, r in ipairs(list) do
+            if r.emitting then nEmit = nEmit + 1 end
+        end
+
+        if gd.key == "camera" then
+            -- The camera is not a tracked entity -- the tick loop appends its
+            -- own `{cam=...}` column after `Tracker:snapshot` returns -- so it
+            -- gets a line and not a row. A row would imply a slot table it
+            -- does not have.
+            if not on then
+                setTxt(head, gd.label .. "  \xE2\x80\x94  SOURCE OFF")
+                setCol(head, THEME.subtext)
+            elseif not roster.cameraReadable then
+                setTxt(head, gd.label
+                    .. "  \xE2\x80\x94  ON, but workspace.CurrentCamera is nil")
+                setCol(head, THEME.danger)
+            elseif roster.cameraEmitting then
+                setTxt(head, fmt("%s  \xC2\xB7  emitting  \xC2\xB7  %d cols",
+                    gd.label, roster.cameraTicks or 0))
+                setCol(head, THEME.success)
+            elseif writing then
+                -- [2.5.3/CAMTICK] ON, a file is being written, and no camera
+                -- column has reached a frame inside the freshness window.
+                -- 2.5.2 printed "emitting" here because it read the setting.
+                setTxt(head, fmt("%s  \xE2\x80\x94  ON, but NO COLUMN"
+                    .. " (%d this recording)", gd.label, roster.cameraTicks or 0))
+                setCol(head, THEME.danger)
+            else
+                setTxt(head, gd.label .. "  \xC2\xB7  idle")
+                setCol(head, THEME.subtext)
+            end
+        elseif gd.unlisted then
+            -- Loud on purpose. Reaching here means either a new subject kind
+            -- exists that RECTAB.GROUPS does not name, or an entry is marked
+            -- isSubject with no subjectKind. Both are defects, and both used
+            -- to present as a row that simply was not there.
+            setTxt(head, fmt("%s  %d  \xC2\xB7  %d emitting", gd.label,
+                #list, nEmit))
+            setCol(head, THEME.danger)
+        elseif not on then
+            setTxt(head, gd.label .. "  \xE2\x80\x94  SOURCE OFF")
+            setCol(head, THEME.subtext)
+        elseif #list == 0 then
+            setTxt(head, gd.label .. "  \xE2\x80\x94  none found")
+            setCol(head, THEME.subtext)
+        else
+            setTxt(head, fmt("%s  %d  \xC2\xB7  %d emitting",
+                gd.label, #list, nEmit))
+            setCol(head, (writing and nEmit == 0) and THEME.danger or THEME.accent)
+        end
+
+        for _, r in ipairs(list) do
+            order = order + 1
+            seen[r.uid] = true
+            local row = sp.rows[r.uid]
+            if not row then
+                row = RECTAB.row(sp.rowsHost)
+                sp.rows[r.uid] = row
+            end
+            setOrder(row.frame, order)
+
+            local dist = "\xE2\x80\x94"
+            if r.dist then
+                dist = fmt("%.0f%s", r.dist, r.distLive and "*" or "")
+            end
+            local state
+            if r.emitting then state = "REC"
+            elseif not r.live then state = "no live part"
+            elseif (r.culled or 0) > 0 then state = fmt("culled %d", r.culled)
+            else state = "silent" end
+
+            setTxt(row.name, fmt("[%d] %s", r.uid, tostring(r.name)))
+            setTxt(row.meta, fmt("%s \xC2\xB7 %dp/%dj \xC2\xB7 %s \xC2\xB7 %s",
+                dist, r.slots or 0, r.joints or 0, tostring(r.scope), state))
+            local c = r.emitting and THEME.text or THEME.subtext
+            setCol(row.name, c)
+            setCol(row.meta, c)
+            local dcol = THEME.standby
+            if r.emitting then dcol = THEME.success
+            elseif not r.live then dcol = THEME.danger
+            elseif r.scope == "out" then dcol = THEME.warn end
+            if row.dot.BackgroundColor3 ~= dcol then
+                row.dot.BackgroundColor3 = dcol
+            end
+        end
+    end
+
+    for uid, row in pairs(sp.rows) do
+        if not seen[uid] then
+            pcall(function() row.frame:Destroy() end)
+            sp.rows[uid] = nil
+        end
+    end
+    -- [2.5.3/UNLISTED] Unlisted groups come and go with the rows that caused
+    -- them, so their headers must too -- otherwise the panel keeps a red
+    -- "0 emitting" header for a fault that has cleared, which is the same
+    -- class of lie in the other direction.
+    for key, head in pairs(sp.heads) do
+        if not seenHead[key] then
+            pcall(function() head:Destroy() end)
+            sp.heads[key] = nil
+        end
+    end
+end
+
 function UI:_refreshStatus()
     local ctl = self.recordCtl; if not ctl then return end
     local s = ctl.status
@@ -11627,8 +13269,68 @@ function UI:_refreshStatus()
     else
         s.fields.buffer.Text = "off"
     end
-    local nt = 0; for _ in pairs(rec.tracker.tracked) do nt = nt + 1 end
-    s.fields.tracked.Text = tostring(nt)
+    -- [2.5.2/RECTAB] ONE roster snapshot per repaint, shared by the status
+    -- row, the health panel and the source list. Three readers of one
+    -- snapshot cannot disagree with each other, and the cost is paid once.
+    -- What used to be here was `#rec.tracker.tracked` printed as "Players
+    -- tracked", which counted vehicles and called them players.
+    local roster = rec.tracker:rosterSnapshot(rec.cfg)
+    do
+        -- [2.5.3/UNLISTED] the same derived list the source panel draws, so
+        -- the breakdown here and the rows below it are counting one
+        -- population. Iterating the literal meant an unlisted source was
+        -- missing from BOTH, and the only visible symptom was that these
+        -- numbers no longer summed to the entity count next to them.
+        local parts = {}
+        -- [2.5.3/UNLISTED] + compile fix: the call is HOISTED out of the
+        -- `for ... in` expression. `ipairs(f(x))` calls `f` exactly once,
+        -- so this is semantically identical -- but inlined here it made
+        -- the whole file stop compiling, SILENTLY (no diagnostic survives
+        -- Studio's output truncation). MEASURED by bisect: this one line
+        -- is the entire difference between the last compiling file
+        -- (13,521 lines) and the broken one (13,630). Do not re-inline it
+        -- without re-running recorder_v2/syntax_check_rocorder.py.
+        local glist = RECTAB.groupList(roster)
+        for _, gd in ipairs(glist) do
+            local n = roster.counts[gd.key]
+            if n and n > 0 then
+                parts[#parts + 1] = fmt("%d %s", n, string.lower(gd.label))
+            end
+        end
+        if #parts == 0 then
+            s.fields.tracked.Text = "nothing tracked"
+        else
+            s.fields.tracked.Text = fmt("%s  (%d emitting)",
+                table.concat(parts, " \xC2\xB7 "), roster.emitting)
+        end
+    end
+    -- [2.5.1/STARTPOS] Distance from where Start was pressed, plus WHICH BAND
+    -- that is, because the raw number is not the thing the user needs -- the
+    -- thresholds are. R is the enter radius, R*H the leave radius, and the
+    -- band between them is the dead band the hysteresis exists to create.
+    do
+        local here = (_captureOrigin())
+        if rec.session and rec.startPos and here then
+            local d = (here - rec.startPos).Magnitude
+            -- [2.5.2/DEBUGVIEW] This used to open-code the same two clamps
+            -- `_radiusVerdict` applies. It calls the one definition now, so
+            -- this readout, the in-world overlay and the rule cannot drift
+            -- apart. `Tracker.radiusBand` uses <= at the enter edge where
+            -- this used <, so a distance exactly equal to R now reads
+            -- "inside enter radius" -- which is what the RULE does with it
+            -- (`d <= R`); the old strict < was the readout disagreeing with
+            -- the rule on the boundary.
+            local band, R, L = Tracker.radiusBand(d, rec.cfg)
+            local bandText = (band == "in") and "inside enter radius"
+                or (band == "band") and "IN DEAD BAND" or "PAST LEAVE RADIUS"
+            s.fields.distance.Text = fmt("%.0f studs  (%s;  enter %d / leave %d)",
+                d, bandText, R, math.floor(L + 0.5))
+        elseif rec.session then
+            s.fields.distance.Text = "origin unreadable"
+        else
+            s.fields.distance.Text = "—"
+        end
+    end
     -- replay button: grayed out when Instant Replay is off so it's obvious
     -- the button won't do anything (clicks still notify).
     if rec.cfg.IR_ENABLED then
@@ -11674,6 +13376,10 @@ function UI:_refreshStatus()
             "%s toggle window  ·  %s record  ·  %s save replay",
             rec.cfg.HOTKEY_UI, rec.cfg.HOTKEY_RECORD, rec.cfg.HOTKEY_SAVE_REPLAY)
     end
+
+    -- [2.5.2/RECTAB] the two debug panels, from the same snapshot.
+    self:_refreshHealth(roster)
+    self:_refreshSources(roster)
 
     -- Players panel: live roster + record include/exclude toggles
     self:_refreshPlayerFilter()
@@ -11858,7 +13564,20 @@ function UI:_startStatusLoop()
     self.statusLoopRunning = true
     task.spawn(function()
         while self.gui and self.gui.Parent do
-            if self.visible then self:_refreshStatus() end
+            if self.visible then
+                -- [2.5.2/RECTAB] THE REPAINT MEASURES ITSELF. This loop is
+                -- a task.spawn on the same scheduler as the capture path,
+                -- so its cost is frame time whether or not it runs inside
+                -- the heartbeat -- and an unmeasured cost on a screen that
+                -- exists to display an unmeasured cost is not acceptable.
+                local t0 = os.clock()
+                self:_refreshStatus()
+                local ms = (os.clock() - t0) * 1000
+                self._panelMs  = ms
+                self._panelN   = (self._panelN or 0) + 1
+                self._panelSum = (self._panelSum or 0) + ms
+                if ms > (self._panelMax or 0) then self._panelMax = ms end
+            end
             task.wait(0.2)
         end
         self.statusLoopRunning = false
