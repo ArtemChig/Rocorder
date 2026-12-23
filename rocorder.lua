@@ -854,7 +854,7 @@
 -- `verify_capture_layer.py` ARM 6 is the second site and asserts the key is
 -- ABSENT, so re-adding a self-certifying literal turns it red.
 -- NOT PROVEN: nothing in 2.4.x has run in a live client.
-local ROCORDER_VERSION = "2.5.2-alpha"
+local ROCORDER_VERSION = "2.13.0"
 local REC_FORMAT       = "ROCORDER/4"
 -- [2.5.0/JOINTS] The format string describes the FILE, not the writer. A file
 -- whose frame lines carry a joint section IS a different format and says so;

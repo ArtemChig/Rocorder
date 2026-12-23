@@ -11,13 +11,20 @@
 --
 -- Requires the repo to be PUBLIC (raw.githubusercontent.com refuses anonymous
 -- requests for private repos).
+--
+-- BRANCH `voxelgun`: this loader runs the Voxel Gun recorder
+-- (voxelgun/rocorder_voxelgun.lua), not the generic one. The branch must be
+-- pushed for the fetch to find it. If a local copy exists in the executor
+-- workspace (ROCORDER/dev/rocorder_voxelgun.lua) it is preferred, so an
+-- unpushed working copy can be tested without a push.
 
-local ROCORDER_LOADER_VERSION = "2.0.1-alpha"
+local ROCORDER_LOADER_VERSION = "2.13.0"
 
 local REPO_USER   = "ArtemChig"
 local REPO_NAME   = "Rocorder"
-local BRANCH      = "main"
-local SCRIPT_PATH = "rocorder.lua"
+local BRANCH      = "voxelgun"
+local SCRIPT_PATH = "voxelgun/rocorder_voxelgun.lua"
+local LOCAL_COPY  = "ROCORDER/dev/rocorder_voxelgun.lua"
 
 -- ?t=<unix> defeats the CDN cache so we don't get a stale copy after a push.
 local url = string.format(
@@ -25,7 +32,13 @@ local url = string.format(
     REPO_USER, REPO_NAME, BRANCH, SCRIPT_PATH, os.time()
 )
 
-local ok, body = pcall(game.HttpGet, game, url, true)
+local ok, body
+if isfile and readfile and pcall(isfile, LOCAL_COPY) and isfile(LOCAL_COPY) then
+    ok, body = pcall(readfile, LOCAL_COPY)
+    url = LOCAL_COPY .. " (local copy)"
+else
+    ok, body = pcall(game.HttpGet, game, url, true)
+end
 if not ok then
     warn("[ROCORDER loader] HttpGet failed:", body)
     return
@@ -41,14 +54,14 @@ if body:sub(1, 3) == "404" then
     return
 end
 
-local fn, err = loadstring(body, "=rocorder.lua")
+local fn, err = loadstring(body, "=" .. SCRIPT_PATH)
 if not fn then
     warn("[ROCORDER loader] loadstring failed:", err)
     return
 end
 
-print(string.format("[ROCORDER loader v%s] Fetched %d bytes from %s@%s, running...",
-    ROCORDER_LOADER_VERSION, #body, REPO_NAME, BRANCH))
+print(string.format("[ROCORDER loader v%s] Fetched %d bytes from %s, running...",
+    ROCORDER_LOADER_VERSION, #body, url))
 
 local runOk, runErr = pcall(fn)
 if not runOk then

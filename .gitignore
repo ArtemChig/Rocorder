@@ -35,3 +35,6 @@ scratch_*.png
 
 # Release build artifacts
 ROCORDER-*.zip
+
+# tools/build_release.py output
+dist/

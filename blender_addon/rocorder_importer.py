@@ -1,14 +1,15 @@
 bl_info = {
     "name": "ROCORDER Replay Importer",
     "author": "ROCORDER",
-    "version": (2, 1, 5),
+    "version": (2, 13, 0),
     "blender": (3, 0, 0),
-    "location": "File > Import > Roblox Replay (.rec)",
-    "description": "Import ROCORDER .rec replays as skinned, animated armatures",
-    "warning": "Alpha — reads ROCORDER/3 only; convert a /4 recording first",
+    "location": "File > Import > Roblox Replay (.rec) / ROCORDER Voxel Gun (.vgrec)",
+    "description": "Import ROCORDER .rec replays as skinned, animated armatures, and Voxel Gun .vgrec recordings. "
+                   "The .rec importer reads ROCORDER/3 only; convert a /4 recording first",
+    "warning": "",
     "category": "Import-Export",
 }
-ROCORDER_VERSION = "2.1.5-alpha"
+ROCORDER_VERSION = "2.13.0"
 
 # ============================================================================
 # IMPLEMENTED-IN index  —  MACHINE-CHECKED. Do not edit this block by hand
@@ -186,7 +187,7 @@ import urllib.request
 import urllib.error
 import bpy
 import bmesh
-from bpy.props import StringProperty, FloatProperty, BoolProperty
+from bpy.props import StringProperty, FloatProperty, BoolProperty, EnumProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Vector, Quaternion
@@ -5519,11 +5520,1522 @@ class IMPORT_OT_rocorder(Operator, ImportHelper):
         )
 
 
+# ============================================================================
+# [2.6.0/VOXELGUN] ROCORDER-VG/1 importer — branch `voxelgun` only.
+#
+# Voxel Gun has no Roblox characters (no Humanoid / Motor6D): every rig is a
+# set of anchored MeshParts the game poses itself, so the Voxel Gun recorder
+# writes per-part world transforms (+ Size + Transparency) instead of a joint
+# graph. Grammar: voxelgun/README.md. Evidence: VOXELGUN_NOTES.md.
+#
+# What this importer guarantees:
+#   * ONE mesh datablock per mesh asset id, normalised to a unit box
+#     ((v - bboxCentre) / MeshSize). Every object that shows that mesh — the
+#     same gun in third person on ten players, at 0.25x in first person, every
+#     pooled copy — links the SAME datablock; part Size is object scale.
+#   * ONE object per (player, rig, piece) across that player's whole session:
+#     respawns, pooled bodies and weapon swaps reuse the object and key its
+#     visibility, instead of piling up a new object per life.
+#   * Materials are shared per appearance; per-object transparency is keyed on
+#     object colour alpha and read through an Object Info node.
+#   * Death kits (the game's death "animation" — it has no ragdolls) land in a
+#     Deaths collection with a timeline marker naming the victim.
+# ============================================================================
+VG_FORMAT = "ROCORDER-VG/1"
+_VG_ENUMS = {}
+
+
+def _vg_interp_enum(name):
+    """Integer for foreach_set('interpolation') — derived at runtime, the same
+    way _linear_enum_value does, instead of hard-coding it."""
+    if name in _VG_ENUMS:
+        return _VG_ENUMS[name]
+    probe = bpy.data.objects.new("_rocorder_vg_enum_probe", None)
+    val = 0 if name == "CONSTANT" else 1
+    try:
+        probe.location = (0.0, 0.0, 0.0)
+        probe.keyframe_insert(data_path="location", frame=1)
+        fc = next(iter(_iter_action_fcurves(probe.animation_data.action)))
+        fc.keyframe_points[0].interpolation = name
+        buf = [0]
+        fc.keyframe_points.foreach_get("interpolation", buf)
+        val = int(buf[0])
+    except Exception:
+        pass
+    finally:
+        ad = probe.animation_data
+        if ad and ad.action:
+            bpy.data.actions.remove(ad.action)
+        bpy.data.objects.remove(probe)
+    _VG_ENUMS[name] = val
+    return val
+
+
+class _VGTrack(object):
+    """Everything recorded for one part id (pid)."""
+    __slots__ = ("pid", "pose", "size", "tr", "vis", "look", "last_si")
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.pose = []    # (si, x, y, z, qx, qy, qz, qw)
+        self.size = []    # (si, sx, sy, sz)
+        self.tr = []      # (si, tr)
+        self.vis = []     # (si, 0|1)
+        self.look = []    # (si, lid)
+        self.last_si = -1
+
+
+def _vg_parse(filepath, log):
+    out = {"header": None, "looks": {}, "ents": {}, "parts": {}, "deaths": [], "rigs": {},
+           "events": [], "notes": [], "end": None, "times": [], "keyframes": 0,
+           "tracks": {}, "cam": [], "eye": [], "variants": {}, "bad": 0}
+    tracks = out["tracks"]
+    times = out["times"]
+    cam = out["cam"]
+
+    def trk(pid):
+        t = tracks.get(pid)
+        if t is None:
+            t = tracks[pid] = _VGTrack(pid)
+        return t
+
+    with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            if not line:
+                continue
+            tag = line[0]
+            if tag == "F":
+                parts = line.split(" ")
+                if parts[0] == "F!":
+                    out["keyframes"] += 1
+                try:
+                    t = float(parts[1])
+                except (IndexError, ValueError):
+                    out["bad"] += 1
+                    continue
+                si = len(times)
+                times.append(t)
+                for tok in parts[2:]:
+                    if not tok:
+                        continue
+                    c0 = tok[0]
+                    try:
+                        if c0 == "+" or c0 == "-":
+                            trk(int(tok[1:])).vis.append((si, 1 if c0 == "+" else 0))
+                        elif c0 == "=":
+                            a, b = tok[1:].split(",")
+                            trk(int(a)).look.append((si, int(b)))
+                        elif c0 == "c":
+                            v = [float(x) for x in tok[2:].split(",")]
+                            cam.append((si, v))
+                        elif c0 == "e":
+                            v = [float(x) for x in tok[2:].split(",")]
+                            out["eye"].append((si, v))
+                        else:
+                            pid_s, rest = tok.split(":", 1)
+                            tr = None
+                            if "~" in rest:
+                                rest, trs = rest.split("~", 1)
+                                tr = float(trs)
+                            sz = None
+                            if "|" in rest:
+                                rest, szs = rest.split("|", 1)
+                                sz = [float(x) for x in szs.split(",")]
+                            p = [float(x) for x in rest.split(",")]
+                            tk = trk(int(pid_s))
+                            tk.pose.append((si, p[0], p[1], p[2], p[3], p[4], p[5], p[6]))
+                            if sz is not None:
+                                tk.size.append((si, sz[0], sz[1], sz[2]))
+                            if tr is not None:
+                                tk.tr.append((si, tr))
+                    except (ValueError, IndexError):
+                        out["bad"] += 1
+                continue
+            if len(line) < 3 or line[1] != " ":
+                out["bad"] += 1
+                continue
+            try:
+                obj = json.loads(line[2:])
+            except ValueError:
+                out["bad"] += 1
+                continue
+            if tag == "H":
+                out["header"] = obj
+            elif tag == "L":
+                out["looks"][obj["id"]] = obj
+            elif tag == "E":
+                out["ents"][obj["id"]] = obj
+            elif tag == "P":
+                out["parts"][obj["id"]] = obj
+            elif tag == "K":
+                out["deaths"].append(obj)
+            elif tag == "R":
+                out["rigs"][obj.get("rig")] = obj.get("parent") or {}
+            elif tag == "V":
+                out["variants"][obj.get("name")] = obj
+            elif tag == "X":
+                out["events"].append(obj)
+            elif tag == "N":
+                out["notes"].append(obj)
+            elif tag == "M":
+                out["end"] = obj
+    return out
+
+
+def _vg_asset_dirs(filepath, header):
+    d = os.path.dirname(os.path.abspath(filepath))
+    cands = []
+    rel = (header or {}).get("assetsFolder")
+    if rel:
+        cands.append(os.path.normpath(os.path.join(d, rel)))
+    cands.append(os.path.normpath(os.path.join(d, "..", "..", "assets")))
+    cands.append(os.path.normpath(os.path.join(d, "..", "assets")))
+    cands.append(d)
+    seen, res = set(), []
+    for c in cands:
+        if c not in seen and os.path.isdir(c):
+            seen.add(c)
+            res.append(c)
+    return res
+
+
+def _vg_unit_mesh(name, verts, faces, face_uvs=None):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    if face_uvs is not None:
+        uvl = me.uv_layers.new(name="UVMap")
+        # from_pydata keeps face order and corner order, so loop i of polygon
+        # f is corner i of input face f.
+        flat = [0.0] * (len(me.loops) * 2)
+        for poly in me.polygons:
+            fi = poly.index
+            for ci in range(poly.loop_total):
+                li = poly.loop_start + ci
+                base = fi * 6 + ci * 2
+                if base + 1 < len(face_uvs):
+                    flat[li * 2] = face_uvs[base]
+                    flat[li * 2 + 1] = 1.0 - face_uvs[base + 1]
+        uvl.data.foreach_set("uv", flat)
+    me.validate(clean_customdata=False)
+    me.update()
+    return me
+
+
+def _vg_cube_data():
+    v = [(-0.5, -0.5, -0.5), (0.5, -0.5, -0.5), (0.5, 0.5, -0.5), (-0.5, 0.5, -0.5),
+         (-0.5, -0.5, 0.5), (0.5, -0.5, 0.5), (0.5, 0.5, 0.5), (-0.5, 0.5, 0.5)]
+    f = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    return v, f
+
+
+# ----------------------------------------------------------------------------
+# [2.10.0/VGMATBRIDGE] MaterialBridge (MATBRIDGE/1) integration.
+# The recorded look is converted to a MATBRIDGE descriptor and built by
+# material_bridge.build_material, so Roblox materials (Neon, Glass, metals,
+# SurfaceAppearance PBR + alpha modes, MaterialVariants, decals, reflectance)
+# and sRGB->linear colour are handled in ONE place shared with the rest of RO3D.
+# Found via: an importable `material_bridge`, $ROCORDER_MATBRIDGE, the
+# operator's folder option, a MaterialBridge/python folder next to this add-on,
+# or the RO3D checkout. Absent -> the importer's built-in materials (logged).
+# ----------------------------------------------------------------------------
+# The release zip ships both bridges inside the add-on folder; the second entry is the
+# sibling RO3D checkout, for running straight from this repository.
+_VG_CHECKOUT_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_VG_MATBRIDGE_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "MaterialBridge", "python"),
+    os.path.join(_VG_CHECKOUT_PARENT, "RO3D", "MaterialBridge", "python"),
+)
+
+# [2.11.0/VGPARTICLES] ParticleBridge (PARTBRIDGE/1): the recorder writes <base>.pbjson;
+# pb_sim re-simulates every particle with the measured engine physics and pb_blender
+# builds live Geometry Nodes particles. Same lookup order as MaterialBridge.
+_VG_PARTBRIDGE_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "ParticleBridge", "python"),
+    os.path.join(_VG_CHECKOUT_PARENT, "RO3D", "ParticleBridge", "python"),
+)
+
+
+def _vg_load_partbridge(extra_dir, log):
+    import importlib
+    import sys as _sys
+    dirs = [extra_dir, os.environ.get("ROCORDER_PARTICLEBRIDGE")] + list(_VG_PARTBRIDGE_CANDIDATES)
+    for d in dirs:
+        if d and os.path.isfile(os.path.join(d, "pb_sim.py")):
+            if d not in _sys.path:
+                _sys.path.insert(0, d)
+            try:
+                sim = importlib.import_module("pb_sim")
+                blend = importlib.import_module("pb_blender")
+                return sim, blend, d
+            except Exception as e:  # noqa: BLE001
+                log("ParticleBridge at {} failed to import: {}".format(d, e))
+    return None, None, None
+
+
+def _vg_import_particles(filepath, scn, fps, t0, scale, assets, log, extra_dir=""):
+    path = os.path.splitext(filepath)[0] + ".pbjson"
+    if not os.path.isfile(path):
+        log("particles: no .pbjson next to the recording (recorded before 2.11.0, a clip, "
+            "or the Particles source was off)")
+        return 0
+    sim, blend, where = _vg_load_partbridge(extra_dir, log)
+    if sim is None:
+        log("particles: ParticleBridge not found (looked in {}); skipped".format(
+            [d for d in _VG_PARTBRIDGE_CANDIDATES]))
+        return 0
+    doc = json.load(open(path, encoding="utf-8"))
+    births = sim.simulate(doc)
+    name = os.path.splitext(os.path.basename(filepath))[0][:40] + " Particles"
+    col = bpy.data.collections.new(name)
+    scn.collection.children.link(col)
+    # capture times are seconds since capture start; timeBase is that start on the engine
+    # clock (E.t), the .vgrec time base. A 2.11.0 file before timeBase existed started the
+    # capture at the session's t0 (recordingT0 / t0), within microseconds.
+    time_base = float(doc.get("timeBase", doc.get("recordingT0", doc.get("t0", 0.0))) or 0.0)
+    made, warns = blend.build(doc, births, col, fps=fps, frame_start=1, t_origin=t0 - time_base,
+                              texture_path=assets.get_image_path, name="PB", log=log)
+    for o in made:
+        o.scale = (scale, scale, scale)
+    n = sum(len(b) for b in births.values())
+    log("particles: {} emitters, {} particles re-simulated (ParticleBridge from {}), {} warning(s)".format(
+        len(made), n, where, len(warns)))
+    return n
+
+
+def _vg_load_matbridge(extra_dir, log):
+    import importlib
+    import sys as _sys
+    dirs = [extra_dir, os.environ.get("ROCORDER_MATBRIDGE")] + list(_VG_MATBRIDGE_CANDIDATES)
+    try:
+        import material_bridge as mb  # noqa: F401
+        import rbx_textures as rt  # noqa: F401
+        return mb, rt, getattr(mb, "__file__", "?")
+    except ImportError:
+        pass
+    for d in dirs:
+        if d and os.path.isfile(os.path.join(d, "material_bridge.py")):
+            if d not in _sys.path:
+                _sys.path.insert(0, d)
+            try:
+                mb = importlib.import_module("material_bridge")
+                rt = importlib.import_module("rbx_textures")
+                return mb, rt, d
+            except Exception as e:  # noqa: BLE001
+                log("MaterialBridge at {} failed to import: {}".format(d, e))
+    return None, None, None
+
+
+def _vg_texref(ref):
+    return {"ref": ref, "kind": "assetId"} if ref else None
+
+
+def _vg_descriptor(look, variants):
+    """Recorded look -> MATBRIDGE/1 descriptor (SCHEMA.md)."""
+    decals = look.get("decals") or []
+    carrier = bool(decals and look.get("_carrier_invisible"))
+    v = variants.get(look.get("mv")) if look.get("mv") else None
+    material = look.get("mat") or "Plastic"
+    desc = {
+        "base": {
+            "material": material, "color": list(look.get("col") or [0.64, 0.64, 0.64]),
+            # per-object Transparency is animated through object alpha; a decal
+            # carrier is declared invisible so the bridge builds the decal alone
+            "transparency": 1.0 if carrier else 0.0,
+            "reflectance": float(look.get("refl") or 0.0),
+            "doubleSided": bool(look.get("ds")),
+            "castShadow": look.get("cs") is not False,
+            "colorBaked": False,
+        },
+        "variant": None, "surfaceAppearance": None, "meshTexture": None, "overlays": [],
+    }
+    if v and not v.get("missing"):
+        maps = v.get("maps") or {}
+        desc["variant"] = {
+            "name": v.get("name"), "baseMaterial": v.get("base"),
+            "maps": {"color": _vg_texref(maps.get("ColorMap")), "normal": _vg_texref(maps.get("NormalMap")),
+                     "metalness": _vg_texref(maps.get("MetalnessMap")),
+                     "roughness": _vg_texref(maps.get("RoughnessMap"))},
+            "studsPerTile": v.get("studsPerTile"), "pattern": v.get("pattern") or "Regular",
+        }
+    sa = look.get("sa")
+    if sa:
+        desc["surfaceAppearance"] = {
+            "maps": {"color": _vg_texref(sa.get("ColorMap")), "normal": _vg_texref(sa.get("NormalMap")),
+                     "metalness": _vg_texref(sa.get("MetalnessMap")),
+                     "roughness": _vg_texref(sa.get("RoughnessMap"))},
+            "alphaMode": sa.get("alpha") or "Overlay",
+            "color": list(sa.get("col") or [1, 1, 1]),
+            "emissive": ({"strength": sa["emissive"].get("strength", 0.0),
+                          "tint": sa["emissive"].get("tint", [1, 1, 1]),
+                          "maskRef": _vg_texref(sa["emissive"].get("mask"))}
+                         if sa.get("emissive") else None),
+        }
+    if look.get("cls") == "MeshPart" and look.get("tex"):
+        desc["meshTexture"] = {"ref": look["tex"]}
+    for i, d in enumerate(decals):
+        desc["overlays"].append({"kind": d.get("kind", "Decal"), "face": d.get("face"), "ref": d.get("tex"),
+                                 "color": d.get("col") or [1, 1, 1], "transparency": d.get("tr") or 0.0,
+                                 "z": i, "tile": [d["su"], d["sv"]] if d.get("su") else None})
+    return desc
+
+
+def _vg_make_resolver(rt, assets, library_dir):
+    """The importer's own asset cache first (local .rgba -> PNG, converted once), then the
+    built-in material library if one is installed. No placeholder: a plain-colour part
+    must stay plain, not turn into a checkerboard."""
+    class _VGFetcherResolver(rt.TextureResolver):
+        misses = set()
+
+        def resolve(self, ref, role):
+            path = assets.get_image_path((ref or {}).get("ref")) if ref and ref.get("kind") == "assetId" else None
+            if not path:
+                if ref and ref.get("kind") == "assetId":
+                    _VGFetcherResolver.misses.add(_asset_id(ref.get("ref")) or ref.get("ref"))
+                return None
+            return rt.ResolvedTexture(filepath=path, colorspace=rt.colorspace_for_role(role),
+                                      interpolation="Linear", label=os.path.basename(path))
+    _VGFetcherResolver.misses = set()
+    chain = [_VGFetcherResolver()]
+    if library_dir and os.path.isdir(library_dir):
+        chain.append(rt.BuiltinLibraryResolver(library_dir))
+    res = rt.ChainResolver(chain)
+    res.vg_misses = _VGFetcherResolver.misses
+    return res
+
+
+class _VGAssetFetcher(AssetFetcher):
+    """Local files only. The Voxel Gun recorder extracts every asset in-game
+    from its preserved copies; Roblox's CDN answers anonymous requests for
+    these assets with 401 (MEASURED during inspection), so a network attempt
+    here can only cost time — 84 s on one 6 s recording with missing files."""
+
+    def _download(self, asset_id, ext):
+        self.fail_reason.setdefault(asset_id, "not_extracted")
+        return None
+
+
+class _VGBuilder(object):
+    """Shared datablocks: meshes per asset id, materials per appearance."""
+
+    def __init__(self, assets, log):
+        self.assets = assets
+        self.log = log
+        self.meshes = {}
+        self.mats = {}
+        self.stats = {"mesh_real": 0, "mesh_fallback": 0, "mesh_shared_links": 0,
+                      "materials": 0, "images": 0, "image_missing": 0}
+
+    # Blender-local unit geometry for a Roblox mesh asset: (v - c) / MeshSize,
+    # then Roblox (x, y, z) -> Blender (x, -z, y). Object scale carries Size.
+    def mesh_for_look(self, look, vgroup=None):
+        """Shared mesh datablock for a look. `vgroup` (a bone name) is part of
+        the key because vertex-group names live on the mesh: every object that
+        shares this datablock must be skinned to a bone of that same name."""
+        me = self._mesh_for_look(look, vgroup)
+        if vgroup and me.get("_vg_group") != vgroup:
+            me["_vg_group"] = vgroup
+        return me
+
+    def _mesh_for_look(self, look, vgroup):
+        cls = look.get("cls")
+        mesh_ref = look.get("mesh") if cls == "MeshPart" else None
+        decals = look.get("decals") or []
+        suffix = ("|" + vgroup) if vgroup else ""
+        if mesh_ref:
+            aid = _asset_id(mesh_ref)
+            key = "mesh:" + str(aid) + suffix
+            if key in self.meshes:
+                self.stats["mesh_shared_links"] += 1
+                return self.meshes[key]
+            geom = self.assets.get_mesh(mesh_ref) if aid else None
+            me = None
+            if geom and geom.get("verts") and geom.get("faces"):
+                vs = geom["verts"]
+                # [2.9.0/VGORIGIN] NO RECENTERING. MEASURED by raycasting live
+                # parts: Roblox renders a MeshPart's mesh in the mesh's OWN
+                # coordinates, scaled by Size / MeshSize -- e.g. Bip001 Spine1
+                # spans local x -2.136..+0.205 (= authored bounds x 3), not the
+                # +-1.171 a bbox-centred mesh would. Voxel Gun's meshes keep
+                # their Unity bone pivot as the origin and the game puts the
+                # part CFrame on that pivot, so recentring (what 2.6-2.8 did)
+                # moved every piece by its own bbox offset.
+                if look.get("ms"):
+                    ms = look["ms"]
+                else:
+                    xs = [q[0] for q in vs]; ys = [q[1] for q in vs]; zs = [q[2] for q in vs]
+                    ms = [max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)]
+                bx = ms[0] if abs(ms[0]) > 1e-6 else 1.0
+                by = ms[1] if abs(ms[1]) > 1e-6 else 1.0
+                bz = ms[2] if abs(ms[2]) > 1e-6 else 1.0
+                verts = [(x / bx, -z / bz, y / by) for (x, y, z) in vs]
+                me = _vg_unit_mesh(("VG_mesh_" + str(aid) + suffix)[:63], verts,
+                                   [tuple(f) for f in geom["faces"]], geom.get("face_uvs"))
+                self.stats["mesh_real"] += 1
+            if me is None:
+                v, f = _vg_cube_data()
+                me = _vg_unit_mesh(("VG_mesh_" + str(aid) + "_MISSING" + suffix)[:63], v, f)
+                self.stats["mesh_fallback"] += 1
+                self.log("  mesh {} unavailable -> unit box (extraction missing?)".format(aid))
+            self.meshes[key] = me
+            return me
+        # Plain Part. A fully transparent carrier of decals (bullet holes) is
+        # drawn as its decal planes; otherwise its primitive shape.
+        if decals and look.get("_carrier_invisible"):
+            faces_key = ",".join(sorted(d.get("face", "Front") for d in decals))
+            key = "decal:" + faces_key + suffix
+            if key not in self.meshes:
+                verts, faces, uvs = [], [], []
+                plane = {
+                    "Top": ((0, 0.5, 0), (1, 0, 0), (0, 0, 1)),
+                    "Bottom": ((0, -0.5, 0), (1, 0, 0), (0, 0, -1)),
+                    "Front": ((0, 0, -0.5), (1, 0, 0), (0, 1, 0)),
+                    "Back": ((0, 0, 0.5), (-1, 0, 0), (0, 1, 0)),
+                    "Right": ((0.5, 0, 0), (0, 0, -1), (0, 1, 0)),
+                    "Left": ((-0.5, 0, 0), (0, 0, 1), (0, 1, 0)),
+                }
+                for d in decals:
+                    o, u, w = plane.get(d.get("face", "Front"), plane["Front"])
+                    base = len(verts)
+                    for (a, b) in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)):
+                        rx = o[0] * 1.002 + u[0] * a + w[0] * b
+                        ry = o[1] * 1.002 + u[1] * a + w[1] * b
+                        rz = o[2] * 1.002 + u[2] * a + w[2] * b
+                        verts.append((rx, -rz, ry))
+                    faces.append((base, base + 1, base + 2, base + 3))
+                    uvs.extend([0, 1, 1, 1, 1, 0, 0, 0])
+                me = bpy.data.meshes.new(("VG_decal_" + faces_key.replace(",", "_") + suffix)[:63])
+                me.from_pydata(verts, [], faces)
+                uvl = me.uv_layers.new(name="UVMap")
+                flat = [0.0] * (len(me.loops) * 2)
+                for poly in me.polygons:
+                    for ci in range(poly.loop_total):
+                        li = poly.loop_start + ci
+                        flat[li * 2] = uvs[(poly.index * 4 + ci) * 2]
+                        flat[li * 2 + 1] = 1.0 - uvs[(poly.index * 4 + ci) * 2 + 1]
+                uvl.data.foreach_set("uv", flat)
+                me.update()
+                self.meshes[key] = me
+            return self.meshes[key]
+        shape = look.get("shape") or "Block"
+        key = "prim:" + shape + suffix
+        if key not in self.meshes:
+            if shape == "Ball":
+                bm = bmesh.new()
+                bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=0.5)
+                me = bpy.data.meshes.new("VG_prim_Ball")
+                bm.to_mesh(me)
+                bm.free()
+            elif shape == "Cylinder":
+                # Roblox cylinders run along local X.
+                bm = bmesh.new()
+                bmesh.ops.create_cone(bm, cap_ends=True, segments=16, radius1=0.5,
+                                      radius2=0.5, depth=1.0)
+                bmesh.ops.rotate(bm, verts=bm.verts, cent=(0, 0, 0),
+                                 matrix=Matrix.Rotation(math.radians(90), 3, "Y"))
+                me = bpy.data.meshes.new("VG_prim_Cylinder")
+                bm.to_mesh(me)
+                bm.free()
+            else:
+                v, f = _vg_cube_data()
+                me = _vg_unit_mesh("VG_prim_" + shape, v, f)
+            self.meshes[key] = me
+        return self.meshes[key]
+
+    def _image(self, ref):
+        if not ref:
+            return None
+        path = self.assets.get_image_path(ref)
+        if not path:
+            self.stats["image_missing"] += 1
+            return None
+        try:
+            img = bpy.data.images.load(path, check_existing=True)
+            self.stats["images"] += 1
+            return img
+        except Exception as e:
+            self.log("  image load failed {}: {}".format(path, e))
+            self.stats["image_missing"] += 1
+            return None
+
+    def material_for_look(self, look):
+        mb = getattr(self, "mb", None)
+        if mb is not None:
+            try:
+                desc = _vg_descriptor(look, getattr(self, "variants", {}))
+                mat = mb.build_material(desc, self.resolver, image_cache=self.mb_cache,
+                                        object_alpha=True)
+                self.stats["materials_bridge"] = self.stats.get("materials_bridge", 0) + 1
+                return mat
+            except Exception as e:  # noqa: BLE001 -- never lose the import over one material
+                self.stats["materials_bridge_failed"] = self.stats.get("materials_bridge_failed", 0) + 1
+                self.log("  MaterialBridge failed for look {}: {!r} -> built-in material".format(
+                    look.get("id"), e))
+        return self._material_for_look_builtin(look)
+
+    def _material_for_look_builtin(self, look):
+        decals = look.get("decals") or []
+        if decals and look.get("_carrier_invisible"):
+            tex = decals[0].get("tex")
+            col = decals[0].get("col") or [1, 1, 1]
+            mode = "decal"
+        elif look.get("sa") and look["sa"].get("ColorMap"):
+            tex = look["sa"]["ColorMap"]
+            col = look.get("col") or [1, 1, 1]
+            mode = "sa"
+        else:
+            tex = look.get("tex") or None
+            col = look.get("col") or [0.64, 0.64, 0.64]
+            mode = "tex"
+        neon = (look.get("mat") == "Neon") and not tex
+        # [2.10.0/VGDECAL] A decal's own Transparency, the ONLY thing that fades
+        # it: in Roblox a decal does not inherit its part's Transparency.
+        decal_alpha = (1.0 - float(decals[0].get("tr") or 0.0)) if mode == "decal" else None
+        key = (mode, _asset_id(tex) if tex else None, tuple(round(c, 3) for c in col), neon,
+               round(decal_alpha, 3) if decal_alpha is not None else None)
+        if key in self.mats:
+            return self.mats[key]
+        name = "VG_" + (("img" + str(key[1])) if key[1] else ("col_%02x%02x%02x" % tuple(
+            int(max(0, min(1, c)) * 255) for c in col)))
+        if neon:
+            name += "_neon"
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nodes, links = nt.nodes, nt.links
+        bsdf = nodes.get("Principled BSDF")
+        if bsdf is None:
+            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+            out = nodes.get("Material Output") or nodes.new("ShaderNodeOutputMaterial")
+            links.new(bsdf.outputs[0], out.inputs[0])
+        rgba = (col[0], col[1], col[2], 1.0)
+        bsdf.inputs["Base Color"].default_value = rgba
+        info = nodes.new("ShaderNodeObjectInfo")
+        info.location = (-600, -300)
+        alpha_src = info.outputs["Alpha"]
+        if mode == "decal":
+            # [2.10.0/VGDECAL] NOT the object alpha. Decal carriers (bullet holes)
+            # are parts at Transparency 1, so the object alpha keyed from the part
+            # is 0 -- multiplying by it is what made every bullet hole invisible.
+            dval = nodes.new("ShaderNodeValue")
+            dval.location = (-600, -450)
+            dval.outputs[0].default_value = decal_alpha
+            alpha_src = dval.outputs[0]
+        img = self._image(tex) if tex else None
+        if img is not None:
+            tn = nodes.new("ShaderNodeTexImage")
+            tn.image = img
+            tn.location = (-600, 200)
+            if mode == "tex":
+                # Roblox: transparent texels of a MeshPart texture show the
+                # part's Color underneath; the part itself stays opaque.
+                mix = nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                mix.location = (-300, 200)
+                mix.inputs["A"].default_value = rgba
+                links.new(tn.outputs["Alpha"], mix.inputs["Factor"])
+                links.new(tn.outputs["Color"], mix.inputs["B"])
+                links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
+            else:
+                links.new(tn.outputs["Color"], bsdf.inputs["Base Color"])
+                mul = nodes.new("ShaderNodeMath")
+                mul.operation = "MULTIPLY"
+                mul.location = (-300, -200)
+                links.new(tn.outputs["Alpha"], mul.inputs[0])
+                links.new(alpha_src, mul.inputs[1])     # object alpha, or the decal's own
+                alpha_src = mul.outputs[0]
+        if neon:
+            try:
+                bsdf.inputs["Emission Color"].default_value = rgba
+                bsdf.inputs["Emission Strength"].default_value = 2.0
+            except KeyError:
+                pass
+        try:
+            bsdf.inputs["Roughness"].default_value = 0.8
+        except KeyError:
+            pass
+        links.new(alpha_src, bsdf.inputs["Alpha"])
+        for attr, val in (("surface_render_method", "DITHERED"), ("blend_method", "HASHED")):
+            try:
+                setattr(mat, attr, val)
+                break
+            except (AttributeError, TypeError):
+                continue
+        self.mats[key] = mat
+        self.stats["materials"] += 1
+        return mat
+
+
+def _vg_quat_b(qx, qy, qz, qw):
+    # Rotation conjugated by Roblox->Blender (x, y, z) -> (x, -z, y): the
+    # quaternion's vector part goes through the same axis map.
+    return (qw, qx, -qz, qy)
+
+
+def _vg_key_object(obj, frames_pose, pose_rows, frames_size, size_rows, frames_vis, vis_vals,
+                   frames_alpha, alpha_vals, lin, const):
+    """Bulk-write loc / quat / scale / hide / colour alpha f-curves."""
+    if frames_pose:
+        r = pose_rows[0]
+        obj.location = (r[0], r[1], r[2])
+        obj.rotation_quaternion = (r[3], r[4], r[5], r[6])
+        obj.keyframe_insert(data_path="location", frame=frames_pose[0])
+        obj.keyframe_insert(data_path="rotation_quaternion", frame=frames_pose[0])
+    if frames_size:
+        s = size_rows[0]
+        obj.scale = (s[0], s[1], s[2])
+        obj.keyframe_insert(data_path="scale", frame=frames_size[0])
+    if frames_vis:
+        obj.hide_viewport = bool(vis_vals[0])
+        obj.hide_render = bool(vis_vals[0])
+        obj.keyframe_insert(data_path="hide_viewport", frame=frames_vis[0])
+        obj.keyframe_insert(data_path="hide_render", frame=frames_vis[0])
+    if frames_alpha:
+        obj.color = (1.0, 1.0, 1.0, alpha_vals[0])
+        obj.keyframe_insert(data_path="color", index=3, frame=frames_alpha[0])
+    ad = obj.animation_data
+    if ad is None or ad.action is None:
+        return 0
+    idx = _fcurve_index(ad.action)
+    keys = 0
+    for path, frames, rows, cnt, interp in (
+            ("location", frames_pose, pose_rows, 3, lin),
+            ("rotation_quaternion", frames_pose, pose_rows, 4, lin),
+            ("scale", frames_size, size_rows, 3, lin)):
+        if not frames:
+            continue
+        off = 3 if path == "rotation_quaternion" else 0
+        for k in range(cnt):
+            fc = idx.get((path, k))
+            if fc is not None:
+                keys += _bulk_fill_fcurve(fc, frames, [rw[off + k] for rw in rows], interp)
+    if frames_vis:
+        for path in ("hide_viewport", "hide_render"):
+            fc = idx.get((path, 0))
+            if fc is not None:
+                keys += _bulk_fill_fcurve(fc, frames_vis, [float(v) for v in vis_vals], const)
+    if frames_alpha:
+        fc = idx.get(("color", 3))
+        if fc is not None:
+            keys += _bulk_fill_fcurve(fc, frames_alpha, alpha_vals, lin)
+    return keys
+
+
+def _vg_apply_filtering(mode, looks, materials, log):
+    """[2.12.0/VGRESAMPLE] AUTO = what Roblox does: bilinear, nearest-neighbour only for
+    textures a SurfaceAppearance/Decal/Texture marks ResampleMode=Pixelated. SMOOTH /
+    PIXELATED force one filter on every texture."""
+    pixelated = set()
+    for lk in looks.values():
+        sa = lk.get("sa") or {}
+        if sa.get("rm") == "Pixelated":
+            for k in ("ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap"):
+                aid = _asset_id(sa.get(k))
+                if aid:
+                    pixelated.add(aid)
+        for d in lk.get("decals") or []:
+            if d.get("rm") == "Pixelated":
+                aid = _asset_id(d.get("tex"))
+                if aid:
+                    pixelated.add(aid)
+    n_close = n_lin = 0
+    for mat in materials:
+        if not mat or not mat.node_tree:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type != "TEX_IMAGE" or not node.image:
+                continue
+            aid = node.image.name.split(".")[0]
+            want = "Closest" if (mode == "PIXELATED" or (mode == "AUTO" and aid in pixelated)) else "Linear"
+            if node.interpolation != want:
+                node.interpolation = want
+            if want == "Closest":
+                n_close += 1
+            else:
+                n_lin += 1
+    log("texture filtering {}: {} nearest, {} bilinear ({} texture(s) marked Pixelated in the recording)".format(
+        mode, n_close, n_lin, len(pixelated)))
+
+
+def import_voxelgun(context, filepath, scale=1.0, fps=60, import_map=True, import_fx=True,
+                    import_camera=True, skip_invisible=True, use_matbridge=True, matbridge_dir="",
+                    import_particles=True, partbridge_dir="", texture_filtering="AUTO"):
+    t_start = time.time()
+    lines_out = []
+
+    def log(msg):
+        lines_out.append(msg)
+        print("[ROCORDER-VG] " + msg)
+
+    data = _vg_parse(filepath, log)
+    header = data["header"] or {}
+    if header.get("format") != VG_FORMAT:
+        raise ValueError("not a {} file (format={!r})".format(VG_FORMAT, header.get("format")))
+    times = data["times"]
+    if not times:
+        raise ValueError("recording has no frames")
+    looks, ents, parts, tracks = data["looks"], data["ents"], data["parts"], data["tracks"]
+    log("parsed {} frames ({} keyframes), {} parts, {} entities, {} looks, {} deaths, {} events, "
+        "bad lines {}".format(len(times), data["keyframes"], len(parts), len(ents), len(looks),
+                              len(data["deaths"]), len(data["events"]), data["bad"]))
+
+    base = os.path.splitext(os.path.basename(filepath))[0]
+    cache_dir = os.path.join(os.path.dirname(filepath), "rocorder_assets")
+    dirs = _vg_asset_dirs(filepath, header)
+    log("asset folders: {}".format(dirs))
+    assets = _VGAssetFetcher(cache_dir, "", log, local_dirs=dirs)
+    build = _VGBuilder(assets, log)
+    build.variants = data["variants"]
+    if use_matbridge:
+        mb, rt, where = _vg_load_matbridge(matbridge_dir, log)
+        if mb is not None:
+            lib = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(mb.__file__))), "library")
+            build.mb, build.mb_cache = mb, {}
+            build.resolver = _vg_make_resolver(rt, assets, lib)
+            log("materials: MaterialBridge {} from {}".format(
+                getattr(mb, "MATBRIDGE_VERSION", "?"), where))
+        else:
+            log("materials: MaterialBridge NOT FOUND (set the operator's MaterialBridge folder or "
+                "$ROCORDER_MATBRIDGE) -> built-in materials")
+
+    scn = context.scene
+    scn.render.fps = int(fps)
+    scn.render.fps_base = 1.0
+
+    # Stream times are engine seconds; t0 is where this file starts (0 for a
+    # 2.6.0 recording, the clip's first keyframe for an Instant Replay clip).
+    t0 = float(header.get("t0") or 0.0)
+
+    def frame_of(si):
+        return 1.0 + (times[si] - t0) * fps
+
+    def frame_of_t(t):
+        return 1.0 + (float(t or 0.0) - t0) * fps
+
+    # ---- per-pid summaries ---------------------------------------------------
+    death_pids = set()
+    for d in data["deaths"]:
+        for p in d.get("pids") or []:
+            death_pids.add(p)
+
+    def visible_span(tk):
+        """(first si visible, last si visible or None=end)."""
+        first, last = None, None
+        on = False
+        for si, v in tk.vis:
+            if v and not on:
+                on = True
+                if first is None:
+                    first = si
+            elif not v and on:
+                on = False
+                last = si
+        if on:
+            last = None
+        return first, last
+
+    def main_look(pid, tk):
+        """The look the part wore for the longest visible time (skins load a
+        moment after spawn; the default one is not the one to keep)."""
+        p = parts[pid]
+        changes = [(0, p["l"])] + list(tk.look)
+        if len(changes) == 1:
+            return p["l"]
+        dur = {}
+        for i, (si, lid) in enumerate(changes):
+            nxt = changes[i + 1][0] if i + 1 < len(changes) else len(times) - 1
+            dur[lid] = dur.get(lid, 0) + max(0, nxt - si)
+        return max(dur.items(), key=lambda kv: kv[1])[0]
+
+    def ever_drawn(tk, look):
+        if look.get("decals"):
+            return True
+        if not tk.tr:
+            return True
+        return any(v < 0.99 for _, v in tk.tr)
+
+    # ---- group pids into objects --------------------------------------------
+    groups = {}
+    skipped = {"invisible": 0, "map": 0, "fx": 0, "never_shown": 0}
+    for pid, p in parts.items():
+        tk = tracks.get(pid)
+        if tk is None or not tk.vis:
+            skipped["never_shown"] += 1
+            continue
+        ent = ents.get(p["e"], {})
+        kind = ent.get("k", "fx")
+        if kind == "map" and not import_map:
+            skipped["map"] += 1
+            continue
+        if kind == "death":
+            death_pids.add(pid)
+        if kind in ("fx", "aux") and not import_fx and pid not in death_pids:
+            skipped["fx"] += 1
+            continue
+        lid = main_look(pid, tk)
+        look = dict(looks.get(lid, {}))
+        tr0 = tk.tr[0][1] if tk.tr else 0.0
+        look["_carrier_invisible"] = tr0 >= 0.99
+        if skip_invisible and not ever_drawn(tk, look):
+            skipped["invisible"] += 1
+            continue
+        mesh_id = look.get("mesh") or look.get("shape") or "?"
+        if kind in ("body", "aux") and ent.get("uid") is not None:
+            gkey = ("body", ent.get("uid"), p.get("rig", ""), p["n"], p.get("o", 1), mesh_id)
+        elif kind == "viewmodel":
+            gkey = ("vm", ent.get("name"), p.get("rig", ""), p["n"], p.get("o", 1), mesh_id)
+        else:
+            gkey = ("pid", pid)
+        first, last = visible_span(tk)
+        groups.setdefault(gkey, []).append((first if first is not None else 0, last, pid, lid, look))
+
+    # Within a key, pids that are never visible at the same time share one
+    # object (greedy interval packing); overlapping ones get their own.
+    objects = []   # list of dicts {key, pids:[...], look}
+    for gkey, lst in groups.items():
+        lst.sort(key=lambda r: r[0])
+        lanes = []
+        for first, last, pid, lid, look in lst:
+            placed = False
+            for lane in lanes:
+                if lane["end"] is not None and lane["end"] <= first:
+                    lane["pids"].append(pid)
+                    lane["end"] = last
+                    placed = True
+                    break
+            if not placed:
+                lanes.append({"key": gkey, "pids": [pid], "end": last, "look": look, "lid": lid})
+        objects.extend(lanes)
+    log("objects: {} (from {} part lives); skipped {}".format(
+        len(objects), sum(len(o["pids"]) for o in objects), skipped))
+
+    # ---- collections ----------------------------------------------------------
+    root = bpy.data.collections.new("VG " + base[:50])
+    scn.collection.children.link(root)
+    sub = {}
+
+    def coll(*path):
+        key = tuple(path)
+        if key in sub:
+            return sub[key]
+        parent = root if len(path) == 1 else coll(*path[:-1])
+        c = bpy.data.collections.new(path[-1][:60])
+        parent.children.link(c)
+        sub[key] = c
+        return c
+
+    uid_names = {}
+    for e in ents.values():
+        if e.get("uid") is not None and e.get("k") in ("body", "aux"):
+            uid_names.setdefault(e["uid"], e.get("name"))
+
+    lin = _linear_enum_value()
+    const = _vg_interp_enum("CONSTANT")
+    total_keys = 0
+    first_frame = 1.0
+    last_frame = frame_of(len(times) - 1)
+
+    # [2.9.0/VGRIG] Which armature a lane's bone belongs to. Death kits are
+    # identified by their K records (kit kind + pooled slot = one kit rig).
+    death_kit = {}
+    for d in data["deaths"]:
+        rig_of_kind = "dead_explosion" if d.get("kind") == "dummy" else "dead_angel"
+        for p_ in d.get("pids") or []:
+            death_kit.setdefault(p_, (d.get("kind") or "angel", d.get("slot"), rig_of_kind))
+    rig_parents = data["rigs"]   # rig name -> {part name: parent part name}
+
+    def series_of(od):
+        """Merged per-sample series of one object lane, Blender axes."""
+        pose, size, alpha, vis = {}, {}, {}, {}
+        for pid in od["pids"]:
+            tk = tracks[pid]
+            for (si, x, y, z, qx, qy, qz, qw) in tk.pose:
+                pose[si] = (x * scale, -z * scale, y * scale) + _vg_quat_b(qx, qy, qz, qw)
+            for (si, sx, sy, sz) in tk.size:
+                size[si] = (sx * scale, sz * scale, sy * scale)
+            for (si, trv) in tk.tr:
+                alpha[si] = 1.0 - trv
+            for (si, v) in tk.vis:
+                vis[si] = 0 if v else 1          # stored as "hidden"
+        srt = lambda dct: sorted(dct.items())
+        return srt(pose), srt(size), srt(alpha), srt(vis)
+
+    def with_holds(series):
+        """Frames + rows with a hold key on the sample before each change after
+        a gap, so LINEAR interpolation reproduces 'unchanged until here'."""
+        frames, rows = [], []
+        last_si = last_row = None
+        for si, row in series:
+            if last_si is not None and si - last_si > 1:
+                frames.append(frame_of(si - 1)); rows.append(last_row)
+            frames.append(frame_of(si)); rows.append(row)
+            last_si, last_row = si, row
+        return frames, rows
+
+    def continuous(rows, qoff):
+        prev = None
+        out_rows = []
+        for r in rows:
+            q = r[qoff:qoff + 4]
+            if prev is not None and sum(a * b for a, b in zip(q, prev)) < 0:
+                r = r[:qoff] + tuple(-c for c in q) + r[qoff + 4:]
+            prev = r[qoff:qoff + 4]
+            out_rows.append(r)
+        return out_rows
+
+    def vis_keys(vis):
+        fv = [frame_of(si) for si, _ in vis]
+        vv = [h for _, h in vis]
+        if fv and fv[0] > first_frame + 1e-6:
+            fv.insert(0, first_frame); vv.insert(0, 1)
+        return fv, vv
+
+    arm_groups = {}      # key -> {"coll", "name", "lanes": [...]}
+    plain = []
+    for od in objects:
+        gkey = od["key"]
+        pid0 = od["pids"][0]
+        p0 = parts[pid0]
+        ent0 = ents.get(p0["e"], {})
+        kind = ent0.get("k", "fx")
+        rig_path = p0.get("rig", "") or ""
+        if gkey[0] == "body":
+            who = "{} [{}]".format(uid_names.get(gkey[1]) or ent0.get("name"), gkey[1])
+            akey = ("body", gkey[1])
+            c = coll("Bots" if ent0.get("cls") == "bot" else "Players", who)
+            rig_name = rig_path.split("/")[0] if rig_path else ent0.get("name")
+            bone = "{}/{}".format(rig_path or rig_name, p0["n"])
+            aname = who
+        elif gkey[0] == "vm":
+            akey = ("vm",)
+            c = coll("Viewmodel")
+            rig_name = ent0.get("name")
+            bone = "{}/{}".format(rig_name, p0["n"])
+            aname = "Viewmodel"
+        elif pid0 in death_kit:
+            kk, slot, rig_name = death_kit[pid0]
+            akey = ("death", kk, slot)
+            c = coll("Deaths")
+            bone = "{}/{}".format(rig_name, p0["n"])
+            aname = "DeathKit {} #{}".format(kk, slot)
+        else:
+            plain.append(od)
+            continue
+        if p0.get("o", 1) > 1:
+            bone += ".{}".format(p0["o"])
+        g = arm_groups.setdefault(akey, {"coll": c, "name": aname, "lanes": [], "bones": set()})
+        b = bone
+        k = 2
+        while b in g["bones"]:          # overlapping lives of one piece
+            b = "{}.l{}".format(bone, k); k += 1
+        if len(b) > 63:
+            b = b[:54] + "~" + "{:08x}".format(hash(b) & 0xffffffff)
+        g["bones"].add(b)
+        g["lanes"].append({"od": od, "bone": b, "rig": rig_name, "part": p0["n"],
+                           "ord": p0.get("o", 1), "kind": kind})
+
+    # ---- plain objects (map, effects): object transforms as before --------------
+    for ob_i, od in enumerate(plain):
+        pid0 = od["pids"][0]
+        p0 = parts[pid0]
+        ent0 = ents.get(p0["e"], {})
+        kind = ent0.get("k", "fx")
+        look = od["look"]
+        if kind == "map":
+            c = coll("Map", str(ent0.get("name")))
+            nm = "Map|{}".format(p0["n"])
+        elif pid0 in death_pids:
+            c = coll("Deaths")
+            nm = "Death|{}|{}".format(p0["n"], pid0)
+        else:
+            c = coll("Effects")
+            nm = "Fx|{}|{}".format(ent0.get("name") or p0["n"], pid0)
+        me = build.mesh_for_look(look)
+        ob = bpy.data.objects.new(nm[:63], me)
+        mat = build.material_for_look(look)
+        if mat is not None:
+            if len(me.materials) == 0:
+                me.materials.append(mat)
+            ob.material_slots[0].link = "OBJECT"
+            ob.material_slots[0].material = mat
+        ob.rotation_mode = "QUATERNION"
+        ob["rocorder_pids"] = od["pids"]
+        ob["rocorder_kind"] = kind
+        c.objects.link(ob)
+        pose, size, alpha, vis = series_of(od)
+        fp, pr = with_holds(pose)
+        pr = continuous(pr, 3)
+        fs, sr = with_holds(size)
+        fa, av = with_holds(alpha)
+        fv, vv = vis_keys(vis)
+        if kind == "map" and len(fp) <= 1 and len(fs) <= 1:
+            if pr:
+                ob.location = pr[0][:3]
+                ob.rotation_quaternion = pr[0][3:]
+            if sr:
+                ob.scale = sr[0]
+            if av:
+                ob.color = (1.0, 1.0, 1.0, av[0])
+            if fv and len(fv) > 1:
+                total_keys += _vg_key_object(ob, [], [], [], [], fv, vv, [], [], lin, const)
+        else:
+            total_keys += _vg_key_object(ob, fp, pr, fs, sr, fv, vv, fa, av, lin, const)
+
+    # ---- [2.9.0/VGRIG] armatures: one per player / bot / viewmodel / death kit --
+    # Each recorded piece is a bone. Rest = the piece's first recorded pose
+    # (rotation + translation). The piece's mesh object sits at that rest with
+    # Size as its scale, and is rigidly skinned to its bone (one vertex group,
+    # weight 1.0, one Armature modifier) -- the standard model, so mesh data
+    # stays shared. Pose matrix of a bone in armature space at sample t:
+    #     M_t = CF_t * diag(Size_t / Size_rest)          (bone-local axes)
+    # which reproduces world = CF_t * (Size_t * unit_vertex) exactly; the
+    # local channels are then derived with Blender's own convert_local_to_pose
+    # so the parent hierarchy (from R records) and inherit-scale are applied by
+    # Blender's maths, not re-derived here.
+    view_layer = context.view_layer
+    n_arm = n_bones = 0
+    for akey, g in arm_groups.items():
+        lanes = []
+        for ln in g["lanes"]:
+            pose, size, alpha, vis = series_of(ln["od"])
+            if not pose:
+                continue
+            ln["pose"], ln["size"], ln["alpha"], ln["vis"] = pose, size, alpha, vis
+            lanes.append(ln)
+        if not lanes:
+            continue
+        arm_data = bpy.data.armatures.new(("VG_rig " + g["name"])[:63])
+        arm_ob = bpy.data.objects.new(("Rig " + g["name"])[:63], arm_data)
+        arm_ob.show_in_front = True
+        g["coll"].objects.link(arm_ob)
+        n_arm += 1
+        # bone rest matrices from the first pose sample.
+        # [2.9.0/VGROLL] A Blender bone is stored as head/tail/roll, and the
+        # matrix rebuilt from that is unstable when the bone points along
+        # armature -Y (MEASURED: one Spine1 bone came back 0.50 off). Each bone
+        # therefore points along one SIGNED AXIS of its own part; `P` is that
+        # axis relabelling (a rotation by a signed permutation), so the scale in
+        # bone-local axes stays diagonal and the maths below stays exact:
+        #   bone rest = rest @ P,  pose = CF_t @ diag(Size_t/Size_0) @ P
+        # [2.10.0/VGBONEDIR] WHICH axis: 2.9.0 took the most UPWARD one, which
+        # is exact but made bones stick out of the body. Now: towards the
+        # piece's child pieces (thigh -> calf, arm -> gun), else from the pivot
+        # into the piece's own mesh (Voxel Gun meshes are pivoted at the
+        # joint), and only away from those if that axis is within 25 deg of -Y.
+        for ln in lanes:
+            r = ln["pose"][0][1]
+            ln["R0"] = Quaternion(r[3:7]).to_matrix()
+            ln["pos0"] = Vector(r[:3])
+            ln["rest"] = Matrix.Translation(ln["pos0"]) @ ln["R0"].to_4x4()
+            s0 = ln["size"][0][1] if ln["size"] else (1.0, 1.0, 1.0)
+            ln["s0"] = tuple(v if abs(v) > 1e-9 else 1e-9 for v in s0)
+        # part name -> bone name of its first life (ord 1), per rig, for parenting
+        first_bone = {}
+        for ln in lanes:
+            first_bone.setdefault((ln["rig"], ln["part"]), ln["bone"])
+        by_bone = {ln["bone"]: ln for ln in lanes}
+        children = {}
+        for ln in lanes:
+            par_part = (rig_parents.get(ln["rig"]) or {}).get(ln["part"])
+            par_bone = first_bone.get((ln["rig"], par_part)) if par_part else None
+            if par_bone and par_bone != ln["bone"]:
+                children.setdefault(par_bone, []).append(ln)
+        near_neg_y = math.cos(math.radians(25.0))
+        for ln in lanes:
+            R0 = ln["R0"]
+            R0inv = R0.inverted()
+            want, length = None, None
+            kids = children.get(ln["bone"]) or []
+            if kids:
+                acc = Vector((0.0, 0.0, 0.0))
+                for k in kids:
+                    acc += R0inv @ (k["pos0"] - ln["pos0"])
+                acc /= len(kids)
+                if acc.length > 1e-4:
+                    want, length = acc.normalized(), acc.length
+            if want is None:
+                me = build.mesh_for_look(ln["od"]["look"], vgroup=ln["bone"])
+                s0 = ln["s0"]
+                if len(me.vertices):
+                    mn = [1e18] * 3; mx = [-1e18] * 3
+                    for v in me.vertices:
+                        for i in range(3):
+                            c = v.co[i] * s0[i]
+                            if c < mn[i]: mn[i] = c
+                            if c > mx[i]: mx[i] = c
+                    cen = Vector(((mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2))
+                    ext = [mx[i] - mn[i] for i in range(3)]
+                    if cen.length > 0.1 * max(ext):
+                        want = cen.normalized()
+                    else:
+                        i = max(range(3), key=lambda k: ext[k])
+                        want = Vector((0.0, 0.0, 0.0)); want[i] = 1.0
+                    ln["_mn"], ln["_mx"] = mn, mx
+            # Pieces whose Size never changes have bone scale 1 throughout, so
+            # ANY rest rotation stays exact (no shear can arise): point the bone
+            # straight down the limb. Only Size-animated pieces (death kits)
+            # keep the signed-axis restriction above.
+            s0v = ln["s0"]
+            constant_size = all(abs(sz[i] - s0v[i]) <= 1e-6 * max(1.0, abs(s0v[i]))
+                                for _, sz in ln["size"] for i in range(3))
+            if constant_size and want is not None:
+                Q = want.to_track_quat("Y", "Z").to_matrix()
+                ln["P"] = Q.to_4x4()
+                ln["Pinv"] = ln["P"].inverted()
+                if kids and length is not None:
+                    ln["blen"] = max(0.05 * scale, length)
+                elif "_mn" in ln:
+                    ext = max(ln["_mx"][i] - ln["_mn"][i] for i in range(3))
+                    cen_len = Vector(((ln["_mn"][0] + ln["_mx"][0]) / 2, (ln["_mn"][1] + ln["_mx"][1]) / 2,
+                                      (ln["_mn"][2] + ln["_mx"][2]) / 2)).length
+                    ln["blen"] = max(0.05 * scale, 2.0 * cen_len if cen_len > 0.1 * ext else 0.5 * ext)
+                else:
+                    ln["blen"] = max(0.05 * scale, 0.5 * max(s0v))
+                continue
+            cands = []
+            for ai in range(3):
+                for sg in (1.0, -1.0):
+                    world_y = sg * R0.col[ai].y
+                    score = (sg * want[ai]) if want is not None else world_y
+                    cands.append((score, ai, sg, world_y))
+            cands.sort(reverse=True)
+            pick = next((c for c in cands if c[3] > -near_neg_y), cands[0])
+            _, ai, sg, _ = pick
+            ya = Vector((0.0, 0.0, 0.0)); ya[ai] = sg
+            xa = Vector((0.0, 0.0, 0.0)); xa[(ai + 1) % 3] = 1.0
+            za = xa.cross(ya)
+            P = Matrix.Identity(3)
+            P.col[0], P.col[1], P.col[2] = xa, ya, za
+            ln["P"] = P.to_4x4()
+            ln["Pinv"] = ln["P"].inverted()
+            if kids and length is not None:
+                ln["blen"] = max(0.05 * scale, abs((R0inv @ (kids[0]["pos0"] - ln["pos0"]))[ai]))
+            elif "_mn" in ln:
+                ln["blen"] = max(0.05 * scale, ln["_mx"][ai] if sg > 0 else -ln["_mn"][ai])
+            else:
+                ln["blen"] = max(0.05 * scale, 0.5 * max(ln["s0"]))
+        view_layer.objects.active = arm_ob
+        bpy.ops.object.mode_set(mode="EDIT")
+        ebs = arm_data.edit_bones
+        for ln in lanes:
+            eb = ebs.new(ln["bone"])
+            eb.head = (0.0, 0.0, 0.0)
+            eb.tail = (0.0, 1.0, 0.0)
+            eb.matrix = ln["rest"] @ ln["P"]
+            eb.length = ln["blen"]
+        for ln in lanes:
+            par_part = (rig_parents.get(ln["rig"]) or {}).get(ln["part"])
+            par_bone = first_bone.get((ln["rig"], par_part)) if par_part else None
+            if par_bone and par_bone != ln["bone"] and par_bone in ebs:
+                eb = ebs[ln["bone"]]
+                eb.use_connect = False
+                eb.parent = ebs[par_bone]
+                eb.inherit_scale = "NONE"   # Roblox Size never propagates to children
+        bpy.ops.object.mode_set(mode="OBJECT")
+        n_bones += len(lanes)
+
+        # rigidly skinned mesh objects
+        for ln in lanes:
+            od = ln["od"]
+            look = od["look"]
+            me = build.mesh_for_look(look, vgroup=ln["bone"])
+            ob = bpy.data.objects.new(("{}|{}".format(g["name"], ln["bone"]))[:63], me)
+            mat = build.material_for_look(look)
+            if mat is not None:
+                if len(me.materials) == 0:
+                    me.materials.append(mat)
+                ob.material_slots[0].link = "OBJECT"
+                ob.material_slots[0].material = mat
+            g["coll"].objects.link(ob)
+            ob.parent = arm_ob
+            ob.matrix_parent_inverse = Matrix.Identity(4)
+            s0 = ln["s0"]
+            # From the bone's ACTUAL stored rest, so skinning cancels it exactly.
+            ob.matrix_basis = (arm_ob.data.bones[ln["bone"]].matrix_local @ ln["Pinv"]
+                               @ Matrix.Diagonal((s0[0], s0[1], s0[2], 1.0)))
+            vg = ob.vertex_groups.get(ln["bone"])
+            if vg is None:
+                vg = ob.vertex_groups.new(name=ln["bone"])
+                vg.add(list(range(len(me.vertices))), 1.0, "REPLACE")
+            mod = ob.modifiers.new("Armature", "ARMATURE")
+            mod.object = arm_ob
+            ob["rocorder_pids"] = od["pids"]
+            ob["rocorder_kind"] = ln["kind"]
+            fa, av = with_holds(ln["alpha"])
+            fv, vv = vis_keys(ln["vis"])
+            total_keys += _vg_key_object(ob, [], [], [], [], fv, vv, fa, av, lin, const)
+
+        # dense pose evaluation over every sample where any bone changed (+ the
+        # hold sample before a change after a gap)
+        changed = set()
+        for ln in lanes:
+            for si, _ in ln["pose"]:
+                changed.add(si)
+            for si, _ in ln["size"]:
+                changed.add(si)
+        U = set(changed)
+        for si in changed:
+            if si - 1 >= 0 and (si - 1) not in changed:
+                U.add(si - 1)
+        U = sorted(U)
+        bones = arm_ob.data.bones
+        order = []                       # parents first
+        placed = set()
+        pending = list(lanes)
+        while pending:
+            rest_ = []
+            for ln in pending:
+                b = bones[ln["bone"]]
+                if b.parent is None or b.parent.name in placed:
+                    order.append(ln); placed.add(ln["bone"])
+                else:
+                    rest_.append(ln)
+            if len(rest_) == len(pending):
+                order.extend(rest_); break
+            pending = rest_
+        state = {}
+        for ln in order:
+            ln["pi"] = 0
+            ln["zi"] = 0
+            ln["out"] = []
+            ln["prevq"] = None
+        frames = [frame_of(si) for si in U]
+        for si in U:
+            Mw = {}
+            for ln in order:
+                pose = ln["pose"]
+                while ln["pi"] + 1 < len(pose) and pose[ln["pi"] + 1][0] <= si:
+                    ln["pi"] += 1
+                sz = ln["size"]
+                while ln["zi"] + 1 < len(sz) and sz[ln["zi"] + 1][0] <= si:
+                    ln["zi"] += 1
+                r = pose[ln["pi"]][1]
+                cur = sz[ln["zi"]][1] if sz else ln["s0"]
+                s0 = ln["s0"]
+                M = Matrix.LocRotScale(Vector(r[:3]), Quaternion(r[3:7]),
+                                       Vector((cur[0] / s0[0], cur[1] / s0[1], cur[2] / s0[2]))) @ ln["P"]
+                b = bones[ln["bone"]]
+                if b.parent is not None and b.parent.name in Mw:
+                    basis = b.convert_local_to_pose(M, b.matrix_local,
+                                                    parent_matrix=Mw[b.parent.name],
+                                                    parent_matrix_local=b.parent.matrix_local,
+                                                    invert=True)
+                else:
+                    basis = b.convert_local_to_pose(M, b.matrix_local, invert=True)
+                Mw[ln["bone"]] = M
+                loc, rot, scl = basis.decompose()
+                q = (rot.w, rot.x, rot.y, rot.z)
+                pq = ln["prevq"]
+                if pq is not None and q[0] * pq[0] + q[1] * pq[1] + q[2] * pq[2] + q[3] * pq[3] < 0:
+                    q = (-q[0], -q[1], -q[2], -q[3])
+                ln["prevq"] = q
+                ln["out"].append((loc.x, loc.y, loc.z) + q + (scl.x, scl.y, scl.z))
+        # bulk-write the bone f-curves
+        for ln in order:
+            pb = arm_ob.pose.bones[ln["bone"]]
+            pb.rotation_mode = "QUATERNION"
+            o0 = ln["out"][0]
+            pb.location = o0[:3]; pb.rotation_quaternion = o0[3:7]; pb.scale = o0[7:10]
+            for path in ("location", "rotation_quaternion", "scale"):
+                pb.keyframe_insert(data_path=path, frame=frames[0])
+        idx = _fcurve_index(arm_ob.animation_data.action)
+        for ln in order:
+            try:
+                esc = bpy.utils.escape_identifier(ln["bone"])
+            except AttributeError:
+                esc = ln["bone"]
+            base_path = 'pose.bones["{}"].'.format(esc)
+            rows = ln["out"]
+            for path, off, cnt in (("location", 0, 3), ("rotation_quaternion", 3, 4), ("scale", 7, 3)):
+                for k in range(cnt):
+                    fc = idx.get((base_path + path, k))
+                    if fc is not None:
+                        total_keys += _bulk_fill_fcurve(fc, frames, [rw[off + k] for rw in rows], lin)
+    log("rigs: {} armatures, {} bones ({} parent links from {} rig hierarchies in the file)".format(
+        n_arm, n_bones, sum(1 for g in arm_groups.values() for ln in g["lanes"]
+                            if (rig_parents.get(ln["rig"]) or {}).get(ln["part"])), len(rig_parents)))
+
+    # ---- cameras -------------------------------------------------------------
+    # VG_Camera = the camera the game showed (third person when you were in it).
+    # VG_EyeCamera = [2.10.0/VGVIEWS] the first-person eye, for first-person shots
+    # of a third-person session (and identical to VG_Camera in first person).
+    def build_camera(cam_name, samples, make_active):
+        nonlocal total_keys
+        cam_data = bpy.data.cameras.new(cam_name)
+        cam_data.sensor_fit = "VERTICAL"
+        cam_ob = bpy.data.objects.new(cam_name, cam_data)
+        cam_ob.rotation_mode = "QUATERNION"
+        root.objects.link(cam_ob)
+        arr = array.array("f")
+        lens = array.array("f")
+        prevq = None
+        for si, v in samples:
+            m = roblox_cam_posquat_to_blender(v[0], v[1], v[2], v[3], v[4], v[5], v[6], scale)
+            q = m.to_quaternion()
+            if prevq is not None and q.dot(prevq) < 0:
+                q.negate()
+            prevq = q.copy()
+            tr = m.translation
+            f = frame_of(si)
+            arr.extend((f, tr.x, tr.y, tr.z, q.w, q.x, q.y, q.z))
+            fov = max(1.0, min(170.0, v[7]))
+            lens.extend((f, (cam_data.sensor_height * 0.5) / math.tan(math.radians(fov) * 0.5)))
+        total_keys += _write_object_samples(cam_ob, arr, log, data_holder=cam_data, lens_arr=lens)
+        if make_active:
+            scn.camera = cam_ob
+
+    if import_camera and data["cam"]:
+        build_camera("VG_Camera", data["cam"], True)
+    if import_camera and data["eye"]:
+        build_camera("VG_EyeCamera", data["eye"], not data["cam"])
+
+    # ---- deaths + events --------------------------------------------------------
+    for d in data["deaths"]:
+        f = int(round(frame_of_t(d.get("t", 0))))
+        label = "DEATH {} ({})".format(d.get("name") or d.get("victim") or "?", d.get("weapon") or "?")
+        scn.timeline_markers.new(label[:63], frame=f)
+    for e in data["events"]:
+        if e.get("ev") == "ViewMode":
+            a = e.get("a") or []
+            scn.timeline_markers.new("VIEW " + ("third person" if (a and a[0] is True) else "first person"),
+                                     frame=int(round(frame_of_t(e.get("t", 0)))))
+        if e.get("ev") == "Feed.Kill":
+            a = e.get("a") or []
+            f = int(round(frame_of_t(e.get("t", 0))))
+            label = "KILL {} > {}".format(a[0] if len(a) > 0 else "?", a[1] if len(a) > 1 else "?")
+            scn.timeline_markers.new(label[:63], frame=f)
+    txt = bpy.data.texts.new("VG_events_" + base[:40])
+    for e in data["events"]:
+        txt.write("{:.3f} {} {}\n".format(float(e.get("t", 0)) - t0, e.get("ev"), json.dumps(e.get("a"))))
+    for d in data["deaths"]:
+        txt.write("{:.3f} DEATH {}\n".format(float(d.get("t", 0)) - t0, json.dumps(d)))
+
+    scn.frame_start = 1
+    scn.frame_end = max(2, int(math.ceil(last_frame)))
+    if assets.fail_reason:
+        log("MISSING {} assets (not extracted by the recorder — was extraction cancelled "
+            "or still running? In game: _G.ROCORDER_VG:ExtractFolder(<recording folder>)): {}".format(
+                len(assets.fail_reason), sorted(assets.fail_reason)[:20]))
+    try:
+        mats = {sl.material for o in root.all_objects for sl in o.material_slots if sl.material}
+        _vg_apply_filtering(texture_filtering, looks, mats, log)
+    except Exception as e:  # noqa: BLE001
+        log("texture filtering: FAILED {!r}".format(e))
+    n_particles = 0
+    if import_particles:
+        try:
+            n_particles = _vg_import_particles(filepath, scn, fps, t0, scale, assets, log, partbridge_dir)
+        except Exception as e:  # noqa: BLE001 -- particles must never fail the whole import
+            log("particles: FAILED: {!r}".format(e))
+    # [2.10.1/VGTEXWAIT] Say when textures are missing because extraction had not
+    # finished: an import started right after Stop otherwise comes out untextured
+    # with no explanation.
+    missing_tex = set(getattr(getattr(build, "resolver", None), "vg_misses", set()) or set())
+    extraction_note = None
+    try:
+        base_path = os.path.splitext(filepath)[0]
+        meta = json.load(open(base_path + ".meta.json", encoding="utf-8"))
+        want = len(meta.get("assetIds") or [])
+        man_path = base_path + ".assets.json"
+        have = len(json.load(open(man_path, encoding="utf-8")).get("assets") or {}) \
+            if os.path.isfile(man_path) else 0
+        if want and have < want:
+            extraction_note = "asset extraction incomplete ({}/{})".format(have, want)
+    except (OSError, ValueError):
+        pass
+    if missing_tex or extraction_note:
+        log("WARNING: {} texture(s) not on disk{} -- if the recording just stopped, wait for the "
+            "Record tab's Assets panel to finish and import again (materials rebuild). Missing: {}".format(
+                len(missing_tex), "; " + extraction_note if extraction_note else "",
+                sorted(missing_tex)[:12]))
+    if build.stats.get("materials_bridge"):
+        log("materials: {} built by MaterialBridge, {} fell back".format(
+            build.stats.get("materials_bridge", 0), build.stats.get("materials_bridge_failed", 0)))
+    log("built {} objects, {} keys, {} shared meshes ({} real, {} box fallback, {} extra links), "
+        "{} materials, images {} / missing {}; {:.1f}s".format(
+            len(objects), total_keys, len(build.meshes), build.stats["mesh_real"],
+            build.stats["mesh_fallback"], build.stats["mesh_shared_links"],
+            build.stats["materials"], build.stats["images"], build.stats["image_missing"],
+            time.time() - t_start))
+    try:
+        with open(os.path.splitext(filepath)[0] + ".import_log.txt", "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines_out) + "\n")
+    except OSError:
+        pass
+    return {"objects": len(objects), "keys": total_keys, "meshes": len(build.meshes),
+            "stats": build.stats, "skipped": skipped, "missing_textures": len(missing_tex),
+            "extraction_note": extraction_note, "particles": n_particles}
+
+
+class IMPORT_OT_rocorder_voxelgun(Operator, ImportHelper):
+    """Import a ROCORDER Voxel Gun recording (.vgrec)"""
+    bl_idname = "import_scene.rocorder_voxelgun"
+    bl_label = "Import ROCORDER Voxel Gun"
+    bl_options = {"REGISTER", "UNDO"}
+    filename_ext = ".vgrec"
+    filter_glob: StringProperty(default="*.vgrec", options={"HIDDEN"})
+    scale: FloatProperty(name="Scale", description="1.0 = 1 Roblox stud per Blender unit",
+                         default=1.0, min=0.0001, soft_max=10.0)
+    fps: FloatProperty(name="Scene FPS", description="Scene frame rate; keys are placed at the "
+                       "exact recorded times", default=60.0, min=1.0, max=240.0)
+    import_map: BoolProperty(name="Map", default=True)
+    import_fx: BoolProperty(name="Effects (bullet holes, muzzle flashes, rockets…)", default=True)
+    import_camera: BoolProperty(name="Camera", default=True)
+    skip_invisible: BoolProperty(name="Skip never-visible parts", default=True)
+    use_matbridge: BoolProperty(name="Use MaterialBridge",
+                                description="Build Roblox materials with MaterialBridge (MATBRIDGE/1)",
+                                default=True)
+    matbridge_dir: StringProperty(name="MaterialBridge folder",
+                                  description="Folder containing material_bridge.py (empty = auto-detect)",
+                                  default="", subtype="DIR_PATH")
+    import_particles: BoolProperty(name="Particles",
+                                   description="Re-simulate the recorded ParticleEmitters (<recording>.pbjson) "
+                                   "with ParticleBridge as live Geometry Nodes particles",
+                                   default=True)
+    texture_filtering: EnumProperty(name="Texture filtering",
+                                    items=(("AUTO", "Auto (as Roblox)", "Bilinear, nearest-neighbour where the "
+                                            "game set ResampleMode = Pixelated"),
+                                           ("SMOOTH", "Smooth", "Bilinear on every texture"),
+                                           ("PIXELATED", "Pixelated", "Nearest-neighbour on every texture")),
+                                    default="AUTO")
+    partbridge_dir: StringProperty(name="ParticleBridge folder",
+                                   description="Folder containing pb_sim.py (empty = auto-detect)",
+                                   default="", subtype="DIR_PATH")
+
+    def execute(self, context):
+        try:
+            res = import_voxelgun(context, self.filepath, scale=self.scale, fps=self.fps,
+                                  import_map=self.import_map, import_fx=self.import_fx,
+                                  import_camera=self.import_camera,
+                                  skip_invisible=self.skip_invisible,
+                                  use_matbridge=self.use_matbridge,
+                                  matbridge_dir=bpy.path.abspath(self.matbridge_dir) if self.matbridge_dir else "",
+                                  import_particles=self.import_particles,
+                                  texture_filtering=self.texture_filtering,
+                                  partbridge_dir=bpy.path.abspath(self.partbridge_dir) if self.partbridge_dir else "")
+        except Exception as e:
+            self.report({"ERROR"}, "Voxel Gun import failed: {}".format(e))
+            raise
+        if res.get("missing_textures") or res.get("extraction_note"):
+            self.report({"WARNING"}, "Voxel Gun: {} textures missing{} -- wait for asset extraction "
+                        "to finish in game, then import again".format(
+                            res.get("missing_textures", 0),
+                            " ({})".format(res["extraction_note"]) if res.get("extraction_note") else ""))
+        else:
+            self.report({"INFO"}, "Voxel Gun: {} objects, {} shared meshes, {} keys".format(
+                res["objects"], res["meshes"], res["keys"]))
+        return {"FINISHED"}
+
+
+def menu_func_import_voxelgun(self, context):
+    self.layout.operator(IMPORT_OT_rocorder_voxelgun.bl_idname, text="ROCORDER Voxel Gun (.vgrec)")
+
+
 def menu_func_import(self, context):
     self.layout.operator(IMPORT_OT_rocorder.bl_idname, text="Roblox Replay (.rec)")
 
 
-_classes = (IMPORT_OT_rocorder,)
+_classes = (IMPORT_OT_rocorder, IMPORT_OT_rocorder_voxelgun)
 
 
 # ---- Bundled engine-mesh data (base64 of Roblox's shipped v2 .mesh
@@ -5551,9 +7063,11 @@ def register():
     for cls in _classes:
         bpy.utils.register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_voxelgun)
 
 
 def unregister():
+    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_voxelgun)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

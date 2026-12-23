@@ -9,6 +9,283 @@ The current version is the same string across `rocorder.lua`
 (`ROCORDER_VERSION`), `xeno_loader.lua` (`ROCORDER_LOADER_VERSION`), and the
 Blender add-on's `bl_info["version"]` / `ROCORDER_VERSION`.
 
+## 2.13.0 — 2026-12-23 (branch `voxelgun`, stable release)
+
+- **The Blender importer no longer reads your Roblox client cache.** The *Original-resolution
+  textures* option from 2.12.0 is gone, and with it the indexing step on the first import. An
+  import now needs only the recording folder and the `assets` folder the recorder fills.
+  Textures are the extracted copies, at most 1024 px, so pixel art that the game draws from a
+  larger original looks softer than it did in 2.12.0.
+- **The add-on is now one zip that installs as it is.** MaterialBridge and ParticleBridge are
+  inside it, so materials and particles work on any PC. Built by `tools/build_release.py`.
+- Fixed: *Texture filtering* had no effect; every choice gave the same result.
+- Kept from 2.12.0: the *Texture filtering* option and the recorder's `ResampleMode` capture.
+
+## 2.12.0-alpha — 2026-12-17 (branch `voxelgun` only)
+
+- **Pixel-art textures blurry in Blender, crisp in game: fixed at the source.**
+  - *Cause (measured):* everything a script can read is capped at 1024 px: EditableImage
+    (documented maximum), UI images, and the PNG the asset endpoint serves. The 3D renderer
+    instead uses the original upload, which Roblox's CDN serves as KTX2 up to 4096 px and
+    records as `RobloxOriginalWidth`. Pixel art uploaded ×4 renders crisp in game under
+    plain bilinear filtering; our 1024 copy, magnified 4× more, came out soft.
+  - *Fix:* the importer takes the original-resolution texture from your local Roblox client
+    cache (indexed once, incremental afterwards). It uses an original only when two checks
+    pass:
+    - the extracted copy is exactly the size Roblox's 1024 cap would give that original;
+    - the original, downscaled, matches the extracted copy texel by texel.
+  - *Option:* *Original-resolution textures* (on by default).
+- New import option **Texture filtering: Auto / Smooth / Pixelated**.
+  - *Auto* matches Roblox: bilinear, and nearest-neighbour only where the game set the new
+    `ResampleMode = Pixelated` on a SurfaceAppearance, Decal or Texture.
+  - The recorder now captures `ResampleMode` (`rm` in looks) when it isn't Default.
+
+## 2.11.1-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **Fixed: guns vanished on the first shot, and players appeared as their collision
+  boxes, while recording with 2.11.0.**
+  - *Cause:* the particle capture's `__namecall` hook made engine calls of its own
+    (`GetFullName`, `IsA`, `CFrame:GetComponents`) before passing the game's
+    `Emit` call on. That overwrote the method name the engine was about to dispatch.
+  - *Effect:* every game `Emit` ran as the wrong method and threw inside the game's
+    weapon and spawn code. Reproduced live: `Emit(3)` became `GetComponents(3)`.
+  - *Fix:* the hook now forwards the game's call first and untouched, then records
+    it inside a pcall that can never reach the game.
+  - Bodies that spawned broken under 2.11.0 stay that way until they respawn.
+
+## 2.11.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **Particles.** Session recordings now capture every ParticleEmitter (*Sources → Particles*,
+  on by default) into `<recording>.pbjson`. The Blender importer re-simulates them as live
+  Geometry Nodes particles through the new ParticleBridge (`RO3D/ParticleBridge`), on the
+  recording's own clock. New import options: *Particles* and *ParticleBridge folder*.
+- The particle behaviour Roblox doesn't document was measured on a live client, not guessed:
+  - drag also damps acceleration;
+  - squash is area-preserving;
+  - the spread rotation order and its distribution;
+  - Rate timing is sub-frame exact.
+  - Re-simulated particles land within 0.07 studs of the real engine's.
+  - Details: `ParticleBridge/docs/RESEARCH.md`.
+- Particle textures join the normal post-recording asset extraction. The meta file gains a
+  `particles` summary.
+
+## 2.10.1-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **Map textures went missing after importing a fresh recording.**
+  - *Cause 1:* the import ran while asset extraction was still running, so most
+    map textures were not on disk yet.
+  - *Cause 2:* a later import reused those texture-less materials, because
+    MaterialBridge 0.1.0 reused any material whose descriptor matched, whether
+    or not its textures had resolved. MEASURED: 19 of 23 map materials.
+  - *Fix:* MaterialBridge 0.1.1 rebuilds an incomplete material in place. The
+    importer now reports missing textures and incomplete extraction, both in its
+    log and as a Blender warning, instead of finishing silently.
+
+## 2.10.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **Bullet holes were invisible in Blender.**
+  - *Cause:* the decal shader multiplied the texture alpha by the object's
+    alpha. That object alpha is keyed from the part's Transparency, and a
+    bullet hole is a decal on a part at Transparency 1. In Roblox a decal
+    ignores its part's Transparency, so the multiply hid every bullet hole.
+  - *Fix:* decal alpha is texture alpha × (1 − Decal.Transparency) only.
+- **Bones stuck out of the body.**
+  - *Cause:* 2.9.0 pointed each bone along its part's most upward axis. That
+    was correct for the skinning maths but ignored the limb's direction.
+  - *Fix:* a bone now points at its child pieces (thigh → calf, arm → gun);
+    a piece with no children points from its pivot into its own mesh.
+    - Measured on a live recording: all 115 bones with children point
+      exactly at them (0°). In 2.9.0 the median was 9°, max 85°.
+    - Pieces whose Size the game animates (death kits) keep the exact
+      signed-axis rule.
+    - Vertex accuracy is unchanged: ≤ 0.001 studs over 3,532 checks.
+- **New source, "Both first and third person" (default on).** Your
+  first-person hands + gun and your full third-person body + gun are now
+  recorded together, whichever view you play in (O switches). The game
+  normally builds only one of them. While capturing, the other is kept posed
+  by the game's own code, and hidden on your screen only.
+  - Also recorded: the first-person **eye camera** (`e:` token), imported as
+    `VG_EyeCamera` next to `VG_Camera`.
+  - Every view switch is logged as a `ViewMode` event and becomes a
+    "VIEW first/third person" timeline marker.
+  - Live test: your own body was recorded while you were in first person, and
+    the hooks restored cleanly. The gun parts are still unverified, because the
+    test client held no weapon.
+- **MaterialBridge integration.** The importer now builds every material with
+  MaterialBridge (`MATBRIDGE/1`):
+  - Roblox colours converted sRGB→linear;
+  - Neon, Glass and metal presets;
+  - SurfaceAppearance PBR with its alpha modes and emissive;
+  - MaterialVariants (tiled in world space);
+  - reflectance and decals.
+
+  Per-object animated transparency still works, through an Object Info alpha.
+  - The recorder now captures what the bridge needs: Reflectance,
+    CastShadow, MaterialVariant (with a `V` definition record and its maps
+    queued for extraction), SurfaceAppearance Color, and emissive
+    strength/tint/mask (only when a mask exists).
+  - If the bridge cannot be found, the importer logs it and falls back to its
+    own materials.
+  - Measured: 619 / 619 objects built by the bridge, 0 fallbacks.
+
+## 2.9.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+Two defects from the first full test, and their causes.
+
+- **Pieces were offset from where the game draws them.**
+  - *Cause:* the importer recentred every mesh on its bounding box. That is
+    the assumption that holds for avatar meshes, but it does not hold here.
+    MEASURED by raycasting live parts: Roblox renders a MeshPart's mesh in the
+    mesh's own coordinates, scaled by `Size / MeshSize`. For example,
+    `Bip001 Spine1` spans local x −2.136 … +0.205, its authored bounds × 3,
+    not the ±1.171 a recentred mesh would. Voxel Gun's meshes keep their
+    Unity bone pivot as the origin, and the game puts each part's CFrame on
+    that pivot, so recentring moved every piece by its own bounding-box offset
+    (half a head, most of a torso).
+  - *Fix:* meshes are normalised by `MeshSize` only. Verified: 1,008 sampled
+    vertices from the first test recording land within 0.0005 studs of
+    `CFrame * (Size * vertex / MeshSize)`; the residual is the recorder's
+    3-decimal precision.
+- **No skeletal rigs: every piece was its own animated object.**
+  - *Cause:* a design choice in 2.6.0. The game has no Motor6Ds, so the
+    importer keyed object transforms instead of building armatures. That also
+    broke `CLAUDE.md`'s rigid-skinning rule.
+  - *Fix:* every player, bot, your viewmodel and every death kit now imports
+    as an **armature**:
+    - one bone per piece, keyed in local space;
+    - each piece's mesh rigidly skinned to its bone (one vertex group at
+      weight 1.0, one Armature modifier);
+    - mesh data still shared across characters, the third-person gun and the
+      viewmodel.
+- **Bone hierarchy from the game itself.** The recorder now writes an `R`
+  record per rig, taken from the game's rig table (pieces → nodes → node
+  parents). The importer parents bones from it:
+  - Head under Spine1, each Calf under its Thigh;
+  - gun under the right arm, gun parts under `Bone_Root`;
+  - death-kit pieces under `PLAYER_Body`.
+
+  Wear has no rig entry in the game, so its pieces are root bones.
+  Recordings made before 2.9.0 import with root bones only.
+- **Bones point along their part's most-upward axis.** MEASURED: a bone
+  aligned to its part's own axes came back 0.50 off when it pointed along −Y,
+  because Blender rebuilds bone matrices from head/tail/roll and that is
+  unstable there. The choice of axis is a pure relabelling, so the result stays
+  exact; death kits with animated Size verify to 0.00056 studs over 2,560
+  checks.
+
+## 2.8.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **Pause, Resume and Stop for asset extraction**, in the Record tab's Assets
+  panel. Pause holds extraction at the current asset until you press Resume.
+  It survives a script reload, and is shown separately from the automatic
+  pauses (recording running, Instant Replay buffering, *Extract assets* off).
+- **Stop drops the current job.** That is useful when you want to throw this
+  recording away and record another. It takes a second click within 3 s to
+  confirm, because the recording then lacks assets it needs:
+  - its meta is marked `assetsIncomplete` with the missing count;
+  - its `.assets.json` lists the dropped assets as `stopped`;
+  - the Files tab shows it as **MISSING ASSETS** with an **Extract N missing**
+    button that finishes the job later.
+
+  Other queued jobs continue after a Stop.
+- A recording whose extraction had failures is also marked MISSING ASSETS.
+  The mark clears when a later extraction completes.
+- Script API: `_G.ROCORDER_VG:PauseExtraction()`, `:ResumeExtraction()`,
+  `:StopExtraction()`. `:CancelExtraction()` is now an alias of Stop.
+
+## 2.7.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+- **The Voxel Gun recorder is now a complete ROCORDER.** It has the same
+  window as the generic recorder: Record, Sources, Settings and Files tabs,
+  Instant Replay, the corner indicator, rebindable hotkeys (Right Shift / F8 /
+  F7), live 3D labels and asset cache management. The window and widgets are
+  carried over from `rocorder.lua`; only the capture engine and the
+  Voxel Gun–specific panels differ.
+- **Record tab panels for this game:**
+  - Capture health: achieved vs requested rate, measured sampler cost against
+    the frame budget, whether the culling override and death hooks are in
+    place, bodies drawn vs players in the server, and writer state.
+  - A live source list: players, bots, your body, viewmodel rigs, death kits,
+    effects, map and camera.
+  - An assets panel showing preserved copies, extraction progress, and when
+    extraction is paused.
+- **Sources tab:** Players, Bots, Your third-person body, First-person
+  viewmodel, Death animations, Effects, Map, Camera and Game events can each
+  be switched on or off. A change applies immediately; parts that are no
+  longer wanted leave the file with an explicit `-`. The per-player record /
+  only-them / exclude filter works the same way.
+- **Settings:** record off-screen players (the culling override), keyframe /
+  flush / health intervals, preserve copies, extract assets, extract while
+  Instant Replay buffers, extraction budget and the 3D label options. Stored
+  in `ROCORDER/settings_voxelgun.json`, separate from the generic recorder.
+- **Instant Replay** for Voxel Gun. Clips start on a keyframe and restate the
+  static map. Their assets are queued for extraction like a recording's.
+- **Files tab** lists `.vgrec` sessions and clips, with the same delete,
+  clear-unique-assets and copy-path actions as the generic recorder.
+- **Format (additive, still `ROCORDER-VG/1`):**
+  - New header fields: `t0`, `source`, `sources`.
+  - Keyframes restate every present part with `+`.
+  - New entity kind `death`, and a `cls` field (`player` / `bot` / `self`) on
+    body entities.
+  - `health` notes.
+  - Sidecars are now `<base>.meta.json`, `<base>.assets.json` and
+    `<base>.debug.log`; 2.6.0's `meta.json` / `assets.json` are still read.
+- **Blender:** clips import from their `t0`, bots go to a `Bots` collection,
+  and `death` entities go to `Deaths`.
+- Loading this edition tears down a loaded generic ROCORDER (and the
+  reverse), because they share hotkeys.
+- **Not yet run live:** compile-checked in the executor, and its stream
+  tested through the Blender importer. The engine underneath is the one
+  measured live in 2.6.0.
+
+## 2.6.0-alpha — 2026-12-16 (branch `voxelgun` only)
+
+A recorder built for one game, **Voxel Gun**, as an explicit exception to the
+game-agnostic rule. The generic recorder is unchanged apart from its version
+string. Findings: `VOXELGUN_NOTES.md`. Usage and format: `voxelgun/README.md`.
+
+- **New `voxelgun/rocorder_voxelgun.lua`.** Voxel Gun has no Roblox characters
+  (no Humanoid, Motor6D or AnimationTrack). Every rig is anchored MeshParts
+  posed by the game's own Lua animator, so this records per-part world
+  CFrame, Size and Transparency in a new **`ROCORDER-VG/1`** stream
+  (`.vgrec`).
+- **Every player is recorded, not just the ones on screen.** While recording,
+  the game's body culling and distance LOD are switched off, then restored on
+  Stop.
+- **Your first-person viewmodel** (rigs under `CurrentCamera`) and **every
+  third-person gun** are recorded.
+- **Death animations.** The game has no ragdolls; it plays pooled "death kits"
+  (angel statue / exploding dummy). They are recorded, and each one gets a
+  `K` record naming the exact victim, taken from the game's own
+  `died(userId)` call. Measured: 16 of 16 deaths attributed in a 30 s bot
+  match.
+- **Event-driven.** Parts enter and leave through container signals, a pooled
+  body changing owner is caught by its `UserId` signal, skins through
+  `TextureID` signals, and the map through property signals. Only active
+  parts' transforms are polled, once per rendered frame, after the game posed
+  them. Shots, hits, reloads, kills, projectiles and pickups come from the
+  server→client remotes. Measured cost: **0.64 ms per sample** on average
+  (max 2.4 ms) with about 140 active parts.
+- **Preserved copies.** The first time a mesh, texture, SurfaceAppearance map
+  or decal is seen, it is cloned into a `gethui()` folder the game cannot
+  touch.
+- **Asset extraction runs only after Stop**, from those copies, one asset per
+  frame, into the shared `ROCORDER/assets` cache. It pauses while a new
+  recording runs and survives a script reload. Measured: 300 of 300 assets
+  extracted from the first test recording. `_G.ROCORDER_VG:ExtractFolder(f)`
+  re-queues an older recording.
+- **Blender: File → Import → ROCORDER Voxel Gun (.vgrec).** One mesh
+  datablock per asset id, shared by every object that shows it: the same gun
+  in third person, at 0.25× in first person, and every pooled copy. One object
+  per player piece for the whole session; respawns and weapon swaps key its
+  visibility instead of adding objects. Also imports death kits, effects, the
+  map, the camera, and kill/death timeline markers. Measured: a 20 s, 9-player
+  recording imports as 455 objects / 255 meshes in 3.1 s, all real geometry.
+- **Loader on this branch** runs the Voxel Gun recorder (branch `voxelgun`)
+  and prefers a local `ROCORDER/dev/rocorder_voxelgun.lua` if present.
+- **Versions resynced.** The Blender add-on was still at 2.1.5 while the
+  recorder was at 2.5.2; all three files are now 2.6.0-alpha.
+
 ## 2.1.5-alpha — 2026-08-18 (Blender add-on only)
 
 - **An asset saved as a gzip stream is now decompressed instead of being

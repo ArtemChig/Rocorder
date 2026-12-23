@@ -85,6 +85,25 @@ below used to say `/3` and was the marker a `/4` diff had to update.**
 - Full rationale and every measurement:
   `RO3D/RO3D Bundle/evidence/replay/RECORDER_V2.md`.
 
+## Branch `voxelgun` (game-specific exception)
+
+- `voxelgun/rocorder_voxelgun.lua` is a complete ROCORDER edition for the
+  game Voxel Gun. It is allowed to be game-specific; the generic
+  `rocorder.lua` is not. Its window and widgets are carried over from
+  `rocorder.lua`, so a UI fix in one usually belongs in both. Its version
+  string must stay in step with the three files above.
+- Its stream is **`ROCORDER-VG/1`** (`.vgrec`, grammar in
+  `voxelgun/README.md`). The meta file is `ROCORDER-VG-META/1`. Changing the
+  token grammar or removing a field is a **major** bump; adding a field is
+  minor.
+- The same rules as `/4` apply: a part that is gone gets an explicit
+  `-<pid>`, never a held value; frames are one per real sample;
+  `achievedHz` is on disk.
+- Game hooks (culling override, `Deaths.play` / `died` wraps) must be
+  restored on Stop. Code that runs on the game's thread inside a hook must
+  only copy plain data, because that thread cannot touch `gethui()`.
+- Evidence for every Voxel Gun–specific assumption: `VOXELGUN_NOTES.md`.
+
 ## Style / behavior reminders
 
 - Imports prefer the standard rigid-skinning model (vertex-group weight 1.0
